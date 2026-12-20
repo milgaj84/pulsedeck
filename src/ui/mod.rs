@@ -3,6 +3,7 @@ pub mod controls;
 pub mod critical;
 pub mod deck;
 pub mod discover_widget;
+pub mod equalizer;
 pub mod header;
 pub mod help;
 pub mod keybindings_widget;
@@ -14,6 +15,7 @@ pub mod search;
 pub mod settings;
 pub mod sleep_timer;
 pub mod station_details;
+pub mod station_editor;
 pub mod stations;
 pub mod theme;
 
@@ -134,6 +136,8 @@ fn draw_model(frame: &mut Frame, app: &UiModel<'_>) {
         ActiveOverlay::Settings => settings::render(frame, size, app),
         ActiveOverlay::PlaybackDoctor => playback_doctor::render(frame, size, app),
         ActiveOverlay::SleepTimer => sleep_timer::render(frame, size, app),
+        ActiveOverlay::Equalizer => equalizer::render(frame, size, app),
+        ActiveOverlay::StationEditor => station_editor::render(frame, size, app),
         ActiveOverlay::Keybindings => {} // rendered in draw() with full App access
         ActiveOverlay::None => {}
     }

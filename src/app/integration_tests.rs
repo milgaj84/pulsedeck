@@ -869,6 +869,41 @@ mod tests {
             Action::SleepTimerDecrease,
             Action::SleepTimerPreset(15),
             Action::SleepTimerClear,
+            Action::ToggleEqualizer,
+            Action::EqToggleEnabled,
+            Action::EqPrevBand,
+            Action::EqNextBand,
+            Action::EqBandUp,
+            Action::EqBandDown,
+            Action::EqCyclePreset,
+            Action::EqCyclePresetPrev,
+            Action::EqCycleMode,
+            Action::EqToggleAutoPreamp,
+            Action::EqClearStationProfile,
+            Action::EqStartSavePreset,
+            Action::EqSaveInput('S'),
+            Action::EqSaveBackspace,
+            Action::EqSaveConfirm,
+            Action::EqSaveCancel,
+            Action::EqDeletePreset,
+            Action::EqResetFlat,
+            Action::OpenAddStation,
+            Action::OpenEditStation,
+            Action::StationEditorClose,
+            Action::StationEditorSubmit,
+            Action::StationEditorNextField,
+            Action::StationEditorPrevField,
+            Action::StationEditorInput('a'),
+            Action::StationEditorBackspace,
+            Action::StationEditorCursorLeft,
+            Action::StationEditorCursorRight,
+            Action::StationEditorCursorHome,
+            Action::StationEditorCursorEnd,
+            Action::StationEditorClearField,
+            Action::StationEditorDeleteWord,
+            Action::StationEditorPaste("https://example.com/a.mp3".to_string()),
+            Action::StationEditorTestUrl,
+            Action::ClearInput,
             Action::ExportLibrary,
         ]
     }
@@ -886,5 +921,407 @@ mod tests {
             }
             app.update(action);
         }
+    }
+
+    // ── Smart EQ & v1.5 Hardening Integration Tests ──────────────────
+
+    #[test]
+    fn test_smart_auto_eq_switches_profile_across_genres_and_respects_per_station_override() {
+        let mut jazz = crate::radio::Station::basic(
+            "Blue Note Jazz",
+            "https://jazz.example.org/stream",
+            "Jazz",
+            "US",
+            192,
+        );
+        jazz.tags = vec!["jazz".to_string(), "bebop".to_string()];
+
+        let mut talk = crate::radio::Station::basic(
+            "World News Radio",
+            "https://news.example.org/stream",
+            "News",
+            "GB",
+            128,
+        );
+        talk.tags = vec![
+            "news".to_string(),
+            "talk".to_string(),
+            "podcast".to_string(),
+        ];
+
+        let mut custom_jazz = crate::radio::Station::basic(
+            "Custom Override Jazz",
+            "https://custom.example.org/stream",
+            "Jazz",
+            "US",
+            128,
+        );
+        custom_jazz.eq_bands = Some([5, 4, 0, -2, -1]);
+        custom_jazz.eq_preset = Some("custom".to_string());
+
+        let mut app = App::new(Library::in_memory(vec![jazz, talk, custom_jazz]));
+        app.config.audio.eq_enabled = true;
+        app.config.audio.eq_mode = "smart_auto".to_string();
+
+        // Play Jazz -> SmartAuto resolves to Jazz preset
+        app.ui.nav.selected = 0;
+        app.update(Action::PlaySelected);
+        let jazz_profile = app.effective_equalizer();
+        assert_eq!(jazz_profile.preset_label, "Jazz");
+        assert!(matches!(
+            jazz_profile.source,
+            crate::app::equalizer::EqSource::SmartAuto(crate::audio::equalizer::EqPreset::Jazz)
+        ));
+
+        // Switch to News/Talk -> SmartAuto resolves to Voice / Talk
+        app.ui.nav.selected = 1;
+        app.update(Action::PlaySelected);
+        let talk_profile = app.effective_equalizer();
+        assert_eq!(
+            talk_profile.preset_label,
+            crate::audio::equalizer::EqPreset::Talk.label()
+        );
+        assert!(matches!(
+            talk_profile.source,
+            crate::app::equalizer::EqSource::SmartAuto(crate::audio::equalizer::EqPreset::Talk)
+        ));
+
+        // Switch to Jazz station with explicit per-station override -> override wins
+        app.ui.nav.selected = 2;
+        app.update(Action::PlaySelected);
+        let override_profile = app.effective_equalizer();
+        assert_eq!(override_profile.bands, [5, 4, 0, -2, -1]);
+        assert!(matches!(
+            override_profile.source,
+            crate::app::equalizer::EqSource::Station(_)
+        ));
+    }
+
+    #[test]
+    fn test_per_station_eq_survives_edit_url_remove_and_undo() {
+        let mut st = crate::radio::Station::basic(
+            "Synthwave FM",
+            "https://old.synth.example/live.mp3",
+            "Synthwave",
+            "US",
+            192,
+        );
+        st.eq_bands = Some([4, 2, -1, 2, 3]);
+        st.eq_preset = Some("Electronic".to_string());
+
+        let mut app = App::new(Library::in_memory(vec![st]));
+        app.config.audio.eq_enabled = true;
+        app.config.audio.eq_mode = "per_station".to_string();
+        app.update(Action::PlaySelected);
+        assert_eq!(app.effective_equalizer().bands, [4, 2, -1, 2, 3]);
+
+        // Edit station URL via Station Editor
+        app.update(Action::OpenEditStation);
+        app.update(Action::StationEditorNextField);
+        app.update(Action::StationEditorClearField);
+        app.update(Action::StationEditorPaste(
+            "https://new.synth.example/live.mp3".to_string(),
+        ));
+        app.update(Action::StationEditorSubmit);
+
+        assert_eq!(
+            app.playback.view.playing_url.as_deref(),
+            Some("https://new.synth.example/live.mp3")
+        );
+        assert_eq!(app.effective_equalizer().bands, [4, 2, -1, 2, 3]);
+
+        // Remove station from library -> falls back to global EQ
+        app.update(Action::RemoveLibrarySelection);
+        assert!(app.library.stations.is_empty());
+        assert_eq!(app.effective_equalizer().bands, [0, 0, 0, 0, 0]);
+
+        // Undo removal -> per-station EQ is restored and active again
+        app.update(Action::UndoRemoveLibrarySelection);
+        assert_eq!(app.library.stations.len(), 1);
+        assert_eq!(app.effective_equalizer().bands, [4, 2, -1, 2, 3]);
+    }
+
+    #[test]
+    fn test_command_palette_quick_eq_commands_execute_in_normal_mode() {
+        let mut app = App::new(Library::in_memory(vec![station("A", "https://a.example")]));
+        assert!(!app.config.audio.eq_enabled);
+
+        // Toggle equalizer on via Command Palette
+        app.update(Action::OpenCommandPalette);
+        for c in "toggle equalizer on".chars() {
+            app.update(Action::CommandPaletteInput(c));
+        }
+        app.update(Action::CommandPaletteConfirm);
+        assert_eq!(app.ui.input_mode, InputMode::Normal);
+        assert!(app.config.audio.eq_enabled);
+
+        // Cycle equalizer mode via Command Palette
+        let prev_mode = app.config.audio.eq_mode.clone();
+        app.update(Action::OpenCommandPalette);
+        for c in "cycle equalizer mode".chars() {
+            app.update(Action::CommandPaletteInput(c));
+        }
+        app.update(Action::CommandPaletteConfirm);
+        assert_ne!(app.config.audio.eq_mode, prev_mode);
+    }
+
+    #[test]
+    fn test_playback_doctor_and_station_details_render_equalizer_at_80x24() {
+        let mut st = crate::radio::Station::basic(
+            "Midnight Jazz",
+            "https://jazz.example/live.mp3",
+            "Jazz",
+            "US",
+            192,
+        );
+        st.eq_bands = Some([3, 1, 0, 2, 1]);
+        st.eq_preset = Some("Jazz".to_string());
+
+        let mut app = App::new(Library::in_memory(vec![st]));
+        app.config.audio.eq_enabled = true;
+        app.config.audio.eq_mode = "smart_auto".to_string();
+        app.update(Action::PlaySelected);
+
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        // Render Station Details overlay
+        app.update(Action::ToggleStationDetails);
+        assert_eq!(app.ui.overlays.active, ActiveOverlay::StationDetails);
+        terminal
+            .draw(|f| crate::ui::draw(f, &app))
+            .expect("StationDetails should render cleanly at 80x24");
+
+        // Render Playback Doctor overlay
+        app.update(Action::TogglePlaybackDoctor);
+        assert_eq!(app.ui.overlays.active, ActiveOverlay::PlaybackDoctor);
+        terminal
+            .draw(|f| crate::ui::draw(f, &app))
+            .expect("PlaybackDoctor should render cleanly at 80x24");
+    }
+
+    #[test]
+    fn test_unexpected_stream_drop_after_stop_and_replay_auto_reconnects_cleanly() {
+        let st = crate::radio::Station::basic(
+            "Resilient Radio",
+            "https://resilient.example/live.mp3",
+            "Rock",
+            "US",
+            128,
+        );
+        let mock = crate::audio::MockAudioSink::new();
+        let mut app = App::new(Library::in_memory(vec![st]));
+        app.playback.audio = Box::new(mock);
+
+        // User plays, stops intentionally, then immediately replays before Stopped arrives
+        app.update(Action::PlaySelected);
+        app.update(Action::Stop);
+        assert!(app.playback.view.intentional_stop);
+
+        app.update(Action::PlaySelected);
+        assert!(!app.playback.view.intentional_stop);
+
+        // Stream starts playing, then unexpectedly drops (AudioStatus::Stopped with intentional_stop == false)
+        app.playback.view.state = PlaybackState::Playing;
+        app.playback.reconnect.arm(
+            "https://resilient.example/live.mp3".to_string(),
+            std::time::Instant::now(),
+        );
+        let t0 = std::time::Instant::now();
+        app.playback.reconnect.disarm();
+        app.playback
+            .reconnect
+            .arm("https://resilient.example/live.mp3".to_string(), t0);
+
+        // First reconnect fires after 3s and transitions to Connecting
+        app.drive_reconnect(t0 + Duration::from_secs(4));
+        assert_eq!(app.playback.view.state, PlaybackState::Connecting);
+        assert_eq!(app.playback.diagnostics.reconnect_attempts, 1);
+    }
+
+    #[test]
+    fn test_ctrl_u_clear_input_works_across_search_filter_palette_and_eq_save() {
+        let mut app = App::new(Library::in_memory(vec![
+            station("Jazz FM", "https://jazz.example/live.mp3"),
+            station("Rock FM", "https://rock.example/live.mp3"),
+        ]));
+
+        // Search (/)
+        app.update(Action::EnterSearch);
+        for c in "ambient".chars() {
+            app.update(Action::SearchInput(c));
+        }
+        assert_eq!(app.search.query, "ambient");
+        app.update(Action::ClearInput);
+        assert!(app.search.query.is_empty());
+        app.update(Action::ExitSearch);
+
+        // Library Filter (Ctrl+l)
+        app.update(Action::EnterLibraryFilter);
+        for c in "jazz".chars() {
+            app.update(Action::LibraryFilterInput(c));
+        }
+        assert_eq!(app.library_filter_query, "jazz");
+        app.update(Action::ClearInput);
+        assert!(app.library_filter_query.is_empty());
+        app.update(Action::ExitLibraryFilter);
+
+        // Command Palette (:)
+        app.update(Action::OpenCommandPalette);
+        for c in "theme".chars() {
+            app.update(Action::CommandPaletteInput(c));
+        }
+        assert_eq!(app.ui.command_palette.query, "theme");
+        app.update(Action::ClearInput);
+        assert!(app.ui.command_palette.query.is_empty());
+        app.update(Action::CommandPaletteClose);
+
+        // EQ Save Preset (s inside Equalizer overlay)
+        app.update(Action::ToggleEqualizer);
+        app.update(Action::EqStartSavePreset);
+        assert_eq!(app.ui.input_mode, InputMode::EqualizerSave);
+        for c in "Late Night".chars() {
+            app.update(Action::EqSaveInput(c));
+        }
+        assert_eq!(app.ui.overlays.eq_save_name.as_deref(), Some("Late Night"));
+        app.update(Action::ClearInput);
+        assert_eq!(app.ui.overlays.eq_save_name.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn test_reconnect_countdown_renders_cleanly_at_80x24() {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        let mut app = App::new(Library::in_memory(vec![station(
+            "Night Radio",
+            "https://night.example/live.mp3",
+        )]));
+
+        app.playback.view.state =
+            PlaybackState::Error("Connection failed: Connection refused (os error 111)".into());
+        app.playback.reconnect.arm(
+            "https://night.example/live.mp3".to_string(),
+            std::time::Instant::now(),
+        );
+
+        terminal
+            .draw(|f| crate::ui::draw(f, &app))
+            .expect("error + reconnect countdown should render cleanly at 80x24");
+
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            rendered.contains("Station refused connection"),
+            "expected humanized error in status bar, got: {rendered}"
+        );
+        assert!(
+            rendered.contains("Retry"),
+            "expected reconnect countdown in status bar, got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_adaptive_poll_interval_slows_when_idle_and_speeds_up_when_playing() {
+        let mut app = App::new(Library::in_memory(vec![station(
+            "Ambient FM",
+            "https://ambient.example/live.mp3",
+        )]));
+        let active_tick = Duration::from_millis(66);
+
+        // Stopped and flat -> idle power-saving cadence
+        assert_eq!(app.playback.view.state, PlaybackState::Stopped);
+        assert!(app.recommended_poll_interval(active_tick) >= Duration::from_millis(200));
+
+        // Playing -> full active framerate
+        app.playback.view.state = PlaybackState::Playing;
+        assert_eq!(app.recommended_poll_interval(active_tick), active_tick);
+
+        // Paused with decaying peak hold -> stays active until settled, then idles
+        app.playback.view.state = PlaybackState::Paused;
+        app.ui.visualizer_peak_holds = vec![0.4; 40];
+        assert_eq!(app.recommended_poll_interval(active_tick), active_tick);
+        app.ui.visualizer_peak_holds.fill(0.0);
+        assert!(app.recommended_poll_interval(active_tick) >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn test_equalizer_overlay_shows_exact_auto_preamp_attenuation_db() {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        let mut app = App::new(Library::in_memory(vec![station(
+            "Bass Radio",
+            "https://bass.example/live.mp3",
+        )]));
+
+        app.config.audio.eq_enabled = true;
+        app.config.audio.eq_auto_preamp = true;
+        app.config.audio.eq_bands = [6, 3, 0, 1, 2];
+        app.update(Action::ToggleEqualizer);
+
+        terminal
+            .draw(|f| crate::ui::draw(f, &app))
+            .expect("EQ overlay should render cleanly");
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            rendered.contains("On (-6 dB)"),
+            "expected auto-preamp dB readout in EQ overlay, got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_playback_doctor_shows_auto_recovery_count_and_mode() {
+        let backend = ratatui::backend::TestBackend::new(96, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        let mut app = App::new(Library::in_memory(vec![station(
+            "Doctor FM",
+            "https://doctor.example/live.mp3",
+        )]));
+
+        app.playback.diagnostics.auto_recoveries = 2;
+        app.update(Action::TogglePlaybackDoctor);
+
+        terminal
+            .draw(|f| crate::ui::draw(f, &app))
+            .expect("PlaybackDoctor should render cleanly");
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            rendered.contains("auto-recovered: 2"),
+            "expected auto-recovered count in Playback Doctor, got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_switching_stations_resets_visualizer_peak_holds_and_agc_gain() {
+        let mut app = App::new(Library::in_memory(vec![
+            station("Loud Station", "https://loud.example/live.mp3"),
+            station("Quiet Station", "https://quiet.example/live.mp3"),
+        ]));
+        app.playback.audio = Box::new(crate::audio::MockAudioSink::new());
+
+        app.ui.visualizer_peak_holds = vec![0.9; 40];
+        app.ui.visualizer_agc_gain = 0.78;
+
+        app.ui.nav.selected = 1;
+        app.update(Action::PlaySelected);
+
+        assert!(app.ui.visualizer_peak_holds.is_empty());
+        assert!((app.ui.visualizer_agc_gain - 1.0).abs() < f32::EPSILON);
     }
 }

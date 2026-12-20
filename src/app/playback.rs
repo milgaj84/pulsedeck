@@ -34,6 +34,11 @@ impl PlaybackView {
 
 impl App {
     pub(super) fn send_audio_command(&mut self, command: AudioCommand) -> bool {
+        if matches!(command, AudioCommand::Play(_)) {
+            self.playback.view.intentional_stop = false;
+            self.ui.visualizer_peak_holds.clear();
+            self.ui.visualizer_agc_gain = 1.0;
+        }
         if self.playback.audio.send(command) {
             true
         } else {
@@ -58,7 +63,10 @@ impl App {
                 return;
             }
 
+            self.flush_listening_time();
             self.playback.reconnect.disarm();
+            self.playback.active_stream_url_index = 0;
+            self.playback.sleep_fade_factor = 1.0;
             let next_playback = self.playback_after_play_command();
             self.playback.view.playing_url = Some(station.url.clone());
             self.playback.view.state = next_playback;
@@ -67,12 +75,21 @@ impl App {
             self.playback.elapsed_timer.reset();
             self.playback.elapsed_timer.start();
 
-            // Persist last played station URL only after capability is confirmed.
+            // Increment play count for listening statistics and persist last played URL.
+            if let Some(lib_station) = self
+                .library
+                .stations
+                .iter_mut()
+                .find(|s| crate::radio::station_url_matches(&s.url, &station.url))
+            {
+                lib_station.play_count = lib_station.play_count.saturating_add(1);
+            }
             self.library.settings.last_played_url = Some(station.url.clone());
             self.mark_library_dirty();
 
             if self.send_audio_command(AudioCommand::Play(station.url)) {
                 self.sync_volume();
+                self.sync_equalizer();
             }
         }
     }
@@ -124,12 +141,15 @@ impl App {
         };
 
         self.playback.reconnect.disarm();
+        self.playback.active_stream_url_index = 0;
+        self.playback.sleep_fade_factor = 1.0;
         self.playback.view.reset_transient_status();
         self.playback.view.state = PlaybackState::Connecting;
         self.playback.elapsed_timer.reset();
         self.playback.elapsed_timer.start();
         if self.send_audio_command(AudioCommand::Play(url)) {
             self.sync_volume();
+            self.sync_equalizer();
             self.set_info_notice("Retrying stream");
         }
     }
@@ -154,6 +174,8 @@ impl App {
     }
 
     pub(super) fn stop_playback(&mut self) {
+        self.flush_listening_time();
+        self.playback.sleep_fade_factor = 1.0;
         self.playback.view.intentional_stop = true;
         self.playback.elapsed_timer.reset();
         if !self.send_audio_command(AudioCommand::Stop) {
@@ -230,6 +252,167 @@ impl App {
         self.playback.audio.send(AudioCommand::SetVolume(
             self.current_output_volume_fraction(),
         ))
+    }
+
+    pub(super) fn accumulate_listening_time(&mut self, delta: std::time::Duration) {
+        if self.playback.view.state != PlaybackState::Playing {
+            return;
+        }
+        let Some(url) = self.playback.view.playing_url.clone() else {
+            return;
+        };
+        self.playback.listen_time_acc_ms = self
+            .playback
+            .listen_time_acc_ms
+            .saturating_add(delta.as_millis() as u64);
+        let whole_secs = self.playback.listen_time_acc_ms / 1000;
+        if whole_secs == 0 {
+            return;
+        }
+        self.playback.listen_time_acc_ms %= 1000;
+        if let Some(station) = self
+            .library
+            .stations
+            .iter_mut()
+            .find(|s| crate::radio::station_url_matches(&s.url, &url))
+        {
+            station.listen_seconds = station.listen_seconds.saturating_add(whole_secs);
+            self.playback.unsaved_listen_seconds = self
+                .playback
+                .unsaved_listen_seconds
+                .saturating_add(whole_secs);
+            if self.playback.unsaved_listen_seconds >= 30 {
+                self.playback.unsaved_listen_seconds = 0;
+                self.mark_library_dirty();
+            }
+        }
+    }
+
+    pub(super) fn flush_listening_time(&mut self) {
+        if self.playback.unsaved_listen_seconds > 0 {
+            self.playback.unsaved_listen_seconds = 0;
+            self.mark_library_dirty();
+        }
+    }
+
+    /// Returns the currently active stream URL (primary or selected backup mirror).
+    pub(super) fn active_stream_url(&self) -> Option<String> {
+        if let Some(station) = self.now_playing() {
+            let urls = station.stream_urls();
+            if let Some(url) = urls.get(self.playback.active_stream_url_index) {
+                return Some((*url).to_string());
+            }
+        }
+        self.playback.view.playing_url.clone()
+    }
+
+    pub(super) fn bookmark_current_track(&mut self) {
+        let Some(title) = self
+            .playback
+            .view
+            .current_track
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+        else {
+            self.set_error_notice("No active track title to bookmark");
+            return;
+        };
+        let Some(station) = self.now_playing() else {
+            self.set_error_notice("No active station");
+            return;
+        };
+        let Some(path) = crate::saved_tracks::default_saved_tracks_path() else {
+            self.set_error_notice("Could not resolve saved tracks path");
+            return;
+        };
+        let track = crate::saved_tracks::SavedTrack {
+            title: title.clone(),
+            station: station.name.clone(),
+            station_url: station.url.clone(),
+            saved_at_unix: current_unix_time(),
+        };
+        match crate::saved_tracks::append_saved_track(&path, track) {
+            Ok(true) => self.set_info_notice(format!("Bookmarked: {title}")),
+            Ok(false) => self.set_info_notice(format!("Already bookmarked: {title}")),
+            Err(err) => self.set_error_notice(format!("Bookmark failed: {err}")),
+        }
+    }
+
+    pub(super) fn copy_current_track_to_clipboard(&mut self) {
+        let Some(title) = self
+            .playback
+            .view
+            .current_track
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+        else {
+            self.set_error_notice("No active track title to copy");
+            return;
+        };
+        match crate::saved_tracks::copy_to_clipboard_osc52(&title) {
+            Ok(()) => self.set_info_notice(format!("Copied track: {title}")),
+            Err(err) => self.set_error_notice(format!("Clipboard copy failed: {err}")),
+        }
+    }
+
+    pub(super) fn copy_station_url_to_clipboard(&mut self) {
+        let url = self
+            .visible_stations()
+            .get(self.ui.nav.selected)
+            .map(|s| s.url.clone())
+            .or_else(|| self.playback.view.playing_url.clone());
+        let Some(url) = url else {
+            self.set_error_notice("No station URL to copy");
+            return;
+        };
+        match crate::saved_tracks::copy_to_clipboard_osc52(&url) {
+            Ok(()) => self.set_info_notice("Copied station URL to clipboard"),
+            Err(err) => self.set_error_notice(format!("Clipboard copy failed: {err}")),
+        }
+    }
+
+    pub(super) fn run_library_health_check(&mut self) {
+        if self.library.stations.is_empty() {
+            self.set_info_notice("Library is empty");
+            return;
+        }
+        if self.playback.library_check_in_progress {
+            self.set_info_notice("Library health check already running...");
+            return;
+        }
+        let count = self.library.stations.len();
+        self.playback.pending_library_check = Some(self.library.stations.clone());
+        self.playback.library_check_in_progress = true;
+        self.set_info_notice(format!("Checking {count} stations in background..."));
+    }
+
+    /// Consume a queued library health check request for the background runtime.
+    pub fn take_library_health_check_request(&mut self) -> Option<Vec<crate::radio::Station>> {
+        self.playback.pending_library_check.take()
+    }
+
+    /// Apply completed background library health check results without blocking the TUI.
+    pub fn apply_library_health_check_result(
+        &mut self,
+        summary: crate::radio::library_check::LibraryCheckSummary,
+    ) {
+        self.playback.library_check_in_progress = false;
+        for res in &summary.results {
+            if let Some(st) = self
+                .library
+                .stations
+                .iter_mut()
+                .find(|s| crate::radio::station_url_matches(&s.url, &res.url))
+            {
+                st.last_check_ok = Some(res.status.is_ok());
+            }
+        }
+        self.mark_library_dirty();
+        self.set_info_notice(summary.short_notice());
     }
 
     pub(super) fn export_library(&mut self) {
@@ -628,5 +811,110 @@ mod tests {
 
         // clean up
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn play_selected_clears_stale_intentional_stop_flag() {
+        let mut app = test_app();
+        app.playback.view.intentional_stop = true;
+
+        app.play_selected();
+
+        assert!(!app.playback.view.intentional_stop);
+    }
+
+    #[test]
+    fn retry_stream_resets_backup_url_index_to_primary() {
+        let mut app = test_app();
+        app.library.stations[0].backup_urls = vec!["http://backup/a".to_string()];
+        app.playback.view.playing_url = Some("http://a".to_string());
+        app.playback.active_stream_url_index = 1;
+
+        app.retry_stream();
+
+        assert_eq!(app.playback.active_stream_url_index, 0);
+        assert_eq!(app.active_stream_url().as_deref(), Some("http://a"));
+    }
+
+    #[test]
+    fn stop_playback_resets_sleep_fade_factor_and_flushes_listening_time() {
+        let mut app = test_app();
+        app.playback.view.playing_url = Some("http://a".to_string());
+        app.playback.view.state = PlaybackState::Playing;
+        app.playback.sleep_fade_factor = 0.25;
+        app.accumulate_listening_time(std::time::Duration::from_secs(14));
+        assert_eq!(app.playback.unsaved_listen_seconds, 14);
+
+        app.stop_playback();
+
+        assert_eq!(app.playback.sleep_fade_factor, 1.0);
+        assert_eq!(app.playback.unsaved_listen_seconds, 0);
+        assert_eq!(app.library.stations[0].listen_seconds, 14);
+    }
+
+    #[test]
+    fn accumulate_listening_time_flushes_when_crossing_30s_even_with_large_jump() {
+        let mut app = test_app();
+        app.playback.view.playing_url = Some("http://a".to_string());
+        app.playback.view.state = PlaybackState::Playing;
+        app.playback.unsaved_listen_seconds = 28;
+        app.accumulate_listening_time(std::time::Duration::from_secs(5));
+
+        assert_eq!(app.library.stations[0].listen_seconds, 5);
+        assert_eq!(app.playback.unsaved_listen_seconds, 0);
+    }
+
+    #[test]
+    fn run_library_health_check_queues_non_blocking_request_and_applies_result() {
+        let mut app = test_app();
+        app.run_library_health_check();
+
+        assert!(app.playback.library_check_in_progress);
+        let req = app.take_library_health_check_request();
+        assert!(req.is_some());
+        assert_eq!(req.unwrap().len(), 1);
+        // Second call while in progress does not queue a duplicate
+        app.run_library_health_check();
+        assert!(app.take_library_health_check_request().is_none());
+
+        let summary = crate::radio::library_check::LibraryCheckSummary {
+            total: 2,
+            healthy: 1,
+            slow: 0,
+            dead: 1,
+            results: vec![],
+        };
+        app.apply_library_health_check_result(summary);
+        assert!(!app.playback.library_check_in_progress);
+        assert!(matches!(
+            app.ui.notice.current.as_ref(),
+            Some(crate::app::types::AppNotice::Info(msg)) if msg.contains("1 healthy")
+        ));
+    }
+
+    #[test]
+    fn bookmark_and_copy_track_notice_when_nothing_playing() {
+        let mut app = test_app();
+        app.bookmark_current_track();
+        assert!(matches!(
+            app.ui.notice.current.as_ref(),
+            Some(crate::app::types::AppNotice::Error(msg)) if msg.contains("No active track title")
+        ));
+
+        app.copy_current_track_to_clipboard();
+        assert!(matches!(
+            app.ui.notice.current.as_ref(),
+            Some(crate::app::types::AppNotice::Error(msg)) if msg.contains("No")
+        ));
+    }
+
+    #[test]
+    fn copy_station_url_succeeds_for_selected_station() {
+        let mut app = test_app();
+        app.copy_station_url_to_clipboard();
+        assert!(matches!(
+            app.ui.notice.current.as_ref(),
+            Some(crate::app::types::AppNotice::Info(msg)) if msg.contains("Copied station URL")
+        ));
     }
 }

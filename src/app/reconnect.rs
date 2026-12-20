@@ -1,6 +1,10 @@
 use crate::app::PlaybackState;
 use std::time::{Duration, Instant};
 
+/// Background polling interval after fast reconnect attempts are exhausted so
+/// playback resumes automatically when Wi-Fi or suspend/resume recovers.
+const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
 #[derive(Debug)]
 pub struct Reconnect {
     attempts: u8,
@@ -8,6 +12,9 @@ pub struct Reconnect {
     backoff_seconds: Vec<u64>,
     next_attempt_at: Option<Instant>,
     armed_url: Option<String>,
+    in_flight: bool,
+    slow_poll_at: Option<Instant>,
+    jitter_enabled: bool,
 }
 
 impl Reconnect {
@@ -18,39 +25,122 @@ impl Reconnect {
             backoff_seconds,
             next_attempt_at: None,
             armed_url: None,
+            in_flight: false,
+            slow_poll_at: None,
+            jitter_enabled: false,
         }
     }
 
     pub fn arm(&mut self, url: String, now: Instant) {
         if self.armed_url.as_deref() != Some(url.as_str()) {
             self.attempts = 0;
+            self.slow_poll_at = None;
         }
         self.armed_url = Some(url);
-        let index = (self.attempts as usize).min(self.backoff_seconds.len() - 1);
-        let backoff = self.backoff_seconds[index];
-        self.next_attempt_at = Some(now + Duration::from_secs(backoff));
+        self.in_flight = false;
+        let backoff = self
+            .backoff_seconds
+            .get(self.attempts as usize)
+            .or_else(|| self.backoff_seconds.last())
+            .copied()
+            .unwrap_or(5);
+        let delay = self.apply_jitter(Duration::from_secs(backoff), self.attempts);
+        self.next_attempt_at = Some(now + delay);
+        if self.attempts >= self.max_attempts {
+            let slow_delay = self.apply_jitter(SLOW_POLL_INTERVAL, self.attempts.wrapping_add(17));
+            self.slow_poll_at = Some(now + slow_delay);
+        }
     }
 
     pub fn disarm(&mut self) {
         self.attempts = 0;
         self.next_attempt_at = None;
         self.armed_url = None;
+        self.in_flight = false;
+        self.slow_poll_at = None;
     }
 
-    /// Returns the url to retry when it is time and attempts remain.
+    /// Returns the url to retry when it is time and fast attempts remain.
     pub fn take_due(&mut self, now: Instant) -> Option<String> {
         let due = self.next_attempt_at.is_some_and(|t| now >= t);
         if due && self.attempts < self.max_attempts {
             self.attempts += 1;
             self.next_attempt_at = None;
+            self.in_flight = true;
             self.armed_url.clone()
         } else {
             None
         }
     }
 
+    /// Returns the url for a quiet background slow-poll check after fast attempts
+    /// have been exhausted, rescheduling the next check 30 seconds later.
+    pub fn take_slow_poll(&mut self, now: Instant) -> Option<String> {
+        if !self.is_exhausted_failure() {
+            return None;
+        }
+        let due = self.slow_poll_at.is_some_and(|t| now >= t);
+        if due {
+            self.slow_poll_at = None;
+            self.in_flight = true;
+            self.armed_url.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn schedule_slow_poll(&mut self, now: Instant) {
+        if self.armed_url.is_some() && self.exhausted() {
+            self.in_flight = false;
+            let slow_delay = self.apply_jitter(SLOW_POLL_INTERVAL, self.attempts.wrapping_add(31));
+            self.slow_poll_at = Some(now + slow_delay);
+        }
+    }
+
+    /// Enable or disable bounded ±20% jitter on reconnect intervals.
+    pub fn with_jitter(mut self, enabled: bool) -> Self {
+        self.jitter_enabled = enabled;
+        self
+    }
+
+    fn apply_jitter(&self, base: Duration, salt: u8) -> Duration {
+        if !self.jitter_enabled {
+            return base;
+        }
+        let seed = jitter_seed(self.armed_url.as_deref().unwrap_or(""), salt);
+        jittered_delay(base, seed)
+    }
+
     pub fn exhausted(&self) -> bool {
         self.attempts >= self.max_attempts
+    }
+
+    /// True only after all reconnect attempts have been tried AND the last
+    /// attempt has already failed (not while the final attempt is still connecting).
+    pub fn is_exhausted_failure(&self) -> bool {
+        self.exhausted() && !self.in_flight && self.armed_url.is_some()
+    }
+
+    pub fn is_slow_polling(&self) -> bool {
+        self.is_exhausted_failure() && self.slow_poll_at.is_some()
+    }
+
+    /// Seconds remaining until the next fast or slow-poll reconnect attempt.
+    pub fn next_retry_in_secs(&self, now: Instant) -> Option<u64> {
+        if self.in_flight || self.armed_url.is_none() {
+            return None;
+        }
+        let target = if self.attempts < self.max_attempts {
+            self.next_attempt_at?
+        } else {
+            self.slow_poll_at?
+        };
+        let remaining = target.saturating_duration_since(now);
+        Some(
+            remaining
+                .as_secs()
+                .max(usize::from(!remaining.is_zero()) as u64),
+        )
     }
 
     pub fn attempt(&self) -> u8 {
@@ -69,6 +159,28 @@ impl Reconnect {
     }
 }
 
+/// Deterministic lightweight hash for per-stream, per-attempt jitter spreading.
+fn jitter_seed(url: &str, salt: u8) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ u64::from(salt).wrapping_mul(0x9e3779b97f4a7c15);
+    for &b in url.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Applies bounded ±20% jitter to `base` (minimum 1s when `base >= 1s`).
+pub(super) fn jittered_delay(base: Duration, seed: u64) -> Duration {
+    let base_ms = base.as_millis() as u64;
+    if base_ms == 0 {
+        return Duration::ZERO;
+    }
+    // Map seed uniformly into [800, 1200] permille (0.80x .. 1.20x).
+    let factor_permille = 800 + (seed % 401);
+    let jittered_ms = ((base_ms as u128 * factor_permille as u128) / 1000) as u64;
+    Duration::from_millis(jittered_ms.max(1000.min(base_ms)))
+}
+
 impl Default for Reconnect {
     fn default() -> Self {
         Self::new(3, vec![3, 6, 12])
@@ -76,6 +188,25 @@ impl Default for Reconnect {
 }
 
 impl super::App {
+    fn next_backup_stream_url(&self) -> Option<(String, usize, usize)> {
+        let station = self.now_playing()?;
+        let urls = station.stream_urls();
+        let next_idx = self.playback.active_stream_url_index.saturating_add(1);
+        let url = urls.get(next_idx)?;
+        Some(((*url).to_string(), next_idx, urls.len()))
+    }
+
+    pub fn reconnect_countdown_label(&self, now: Instant) -> Option<String> {
+        let secs = self.playback.reconnect.next_retry_in_secs(now)?;
+        if self.playback.reconnect.is_slow_polling() {
+            Some(format!("Waiting for network (retry in {secs}s)"))
+        } else {
+            let next_n = self.playback.reconnect.attempt().saturating_add(1);
+            let max = self.playback.reconnect.max();
+            Some(format!("Reconnecting in {secs}s ({next_n}/{max})"))
+        }
+    }
+
     pub(super) fn drive_reconnect(&mut self, now: Instant) {
         if let Some(url) = self.playback.reconnect.take_due(now) {
             self.playback.elapsed_timer.reset();
@@ -83,16 +214,49 @@ impl super::App {
                 self.playback.reconnect.attempt(),
                 self.playback.reconnect.max(),
             );
+            self.playback.diagnostics.reconnect_attempts = n;
             self.set_info_notice(format!("Reconnecting ({n}/{max})"));
             self.playback.view.state = PlaybackState::Connecting;
             if self.send_audio_command(crate::audio::AudioCommand::Play(url)) {
                 self.sync_volume();
+                self.sync_equalizer();
             }
-        } else if self.playback.reconnect.exhausted()
+        } else if self.playback.reconnect.is_exhausted_failure()
             && matches!(self.playback.view.state, PlaybackState::Connecting)
         {
-            self.playback.view.state = PlaybackState::Error("Reconnect failed".into());
-            self.playback.reconnect.disarm();
+            if let Some((backup_url, idx, total)) = self.next_backup_stream_url() {
+                self.playback.active_stream_url_index = idx;
+                self.playback.reconnect.disarm();
+                self.playback.elapsed_timer.reset();
+                let mirror_num = idx + 1;
+                self.playback.diagnostics.last_recovery =
+                    Some(format!("Failover to backup stream ({mirror_num}/{total})"));
+                self.set_info_notice(format!(
+                    "Switching to backup stream ({mirror_num}/{total})..."
+                ));
+                self.playback.view.state = PlaybackState::Connecting;
+                if self.send_audio_command(crate::audio::AudioCommand::Play(backup_url)) {
+                    self.sync_volume();
+                    self.sync_equalizer();
+                }
+            } else {
+                self.playback.active_stream_url_index = 0;
+                self.playback.view.state = PlaybackState::Error("Reconnect failed".into());
+                self.playback.reconnect.schedule_slow_poll(now);
+                self.playback.diagnostics.last_recovery =
+                    Some("Waiting for network (background retry every 30s)".to_string());
+            }
+        } else if matches!(self.playback.view.state, PlaybackState::Error(_)) {
+            if let Some(url) = self.playback.reconnect.take_slow_poll(now) {
+                self.playback.elapsed_timer.reset();
+                self.playback.diagnostics.last_recovery =
+                    Some("Background network check...".to_string());
+                self.playback.view.state = PlaybackState::Connecting;
+                if self.send_audio_command(crate::audio::AudioCommand::Play(url)) {
+                    self.sync_volume();
+                    self.sync_equalizer();
+                }
+            }
         }
     }
 }
@@ -100,6 +264,45 @@ impl super::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausted_fast_retries_fail_over_to_station_backup_url() {
+        let mut st = crate::radio::Station::basic(
+            "Mirror FM",
+            "http://primary.example/live",
+            "Jazz",
+            "US",
+            128,
+        );
+        st.backup_urls = vec!["http://backup.example/live".to_string()];
+        let mut app = crate::app::App::new(crate::favorites::Library::in_memory(vec![st]));
+        app.ui.nav.selected = 0;
+        app.play_selected();
+
+        let mut t = Instant::now();
+        app.playback.view.state = PlaybackState::Connecting;
+        for _ in 0..3 {
+            app.playback
+                .reconnect
+                .arm("http://primary.example/live".to_string(), t);
+            t += Duration::from_secs(20);
+            assert!(app.playback.reconnect.take_due(t).is_some());
+        }
+        app.playback
+            .reconnect
+            .arm("http://primary.example/live".to_string(), t);
+        assert!(app.playback.reconnect.is_exhausted_failure());
+
+        app.drive_reconnect(t + Duration::from_secs(1));
+        assert_eq!(app.playback.active_stream_url_index, 1);
+        assert_eq!(app.playback.view.state, PlaybackState::Connecting);
+        assert!(app
+            .playback
+            .diagnostics
+            .last_recovery
+            .as_deref()
+            .is_some_and(|s| s.contains("backup stream (2/2)")));
+    }
 
     #[test]
     fn test_reconnect_backoff_and_attempts() {
@@ -496,5 +699,101 @@ mod property_tests {
                 now = at_deadline;
             }
         }
+    }
+
+    #[test]
+    fn test_arm_with_empty_backoff_does_not_panic() {
+        let mut rec = Reconnect::new(3, vec![]);
+        let now = Instant::now();
+        rec.arm("http://radio".to_string(), now);
+        assert!(rec.take_due(now + Duration::from_secs(4)).is_none());
+        assert_eq!(
+            rec.take_due(now + Duration::from_secs(5)),
+            Some("http://radio".to_string())
+        );
+    }
+
+    #[test]
+    fn test_final_reconnect_attempt_is_not_killed_while_in_flight() {
+        let mut app = crate::app::App::new(crate::favorites::Library::in_memory(vec![]));
+        app.playback.reconnect = Reconnect::new(1, vec![3]);
+        let url = "https://radio.example/live.mp3".to_string();
+        app.playback.view.playing_url = Some(url.clone());
+
+        let t0 = Instant::now();
+        app.playback.reconnect.arm(url.clone(), t0);
+        // Attempt 1/1 fires at t0 + 3s
+        app.drive_reconnect(t0 + Duration::from_secs(3));
+        assert_eq!(app.playback.view.state, PlaybackState::Connecting);
+        assert!(app.playback.reconnect.exhausted());
+        assert!(!app.playback.reconnect.is_exhausted_failure());
+
+        // Subsequent UI ticks while attempt 1/1 is still connecting must NOT abort it
+        app.drive_reconnect(t0 + Duration::from_secs(3) + Duration::from_millis(66));
+        assert_eq!(app.playback.view.state, PlaybackState::Connecting);
+
+        // Only after the final attempt actually fails (re-arming while exhausted) does it report failure
+        app.playback.reconnect.arm(url, t0 + Duration::from_secs(5));
+        assert!(app.playback.reconnect.is_exhausted_failure());
+        app.drive_reconnect(t0 + Duration::from_secs(6));
+        assert_eq!(
+            app.playback.view.state,
+            PlaybackState::Error("Reconnect failed".into())
+        );
+    }
+
+    #[test]
+    fn test_slow_poll_recovers_silently_after_fast_attempts_exhaust() {
+        let mut app = crate::app::App::new(crate::favorites::Library::in_memory(vec![]));
+        app.playback.reconnect = Reconnect::new(1, vec![3]);
+        let url = "https://radio.example/live.mp3".to_string();
+        app.playback.view.playing_url = Some(url.clone());
+
+        let t0 = Instant::now();
+        app.playback.reconnect.arm(url.clone(), t0);
+        assert_eq!(
+            app.reconnect_countdown_label(t0),
+            Some("Reconnecting in 3s (1/1)".to_string())
+        );
+
+        // Fast attempt 1/1 fires
+        app.drive_reconnect(t0 + Duration::from_secs(3));
+        assert_eq!(app.playback.view.state, PlaybackState::Connecting);
+
+        // Fast attempt fails -> enters Error state and schedules 30s slow-poll
+        let t_fail = t0 + Duration::from_secs(5);
+        app.playback.reconnect.arm(url, t_fail);
+        app.drive_reconnect(t_fail);
+        assert_eq!(
+            app.playback.view.state,
+            PlaybackState::Error("Reconnect failed".into())
+        );
+        assert!(app.playback.reconnect.is_slow_polling());
+        let label = app
+            .reconnect_countdown_label(t_fail + Duration::from_secs(10))
+            .expect("slow poll countdown should be visible");
+        assert!(label.contains("Waiting for network"));
+
+        // 30s later -> slow-poll fires silently and transitions back to Connecting
+        app.drive_reconnect(t_fail + Duration::from_secs(30));
+        assert_eq!(app.playback.view.state, PlaybackState::Connecting);
+    }
+
+    #[test]
+    fn jittered_delay_stays_within_plus_minus_twenty_percent() {
+        let base = Duration::from_secs(10);
+        for seed in 0..500u64 {
+            let d = jittered_delay(base, seed);
+            assert!(
+                d >= Duration::from_secs(8) && d <= Duration::from_secs(12),
+                "expected 8s..=12s, got {d:?} for seed {seed}"
+            );
+        }
+
+        let mut rec = Reconnect::new(3, vec![10]).with_jitter(true);
+        let now = Instant::now();
+        rec.arm("https://jitter.example/live.mp3".to_string(), now);
+        let secs = rec.next_retry_in_secs(now).expect("scheduled");
+        assert!((8..=12).contains(&secs), "expected 8..=12s, got {secs}s");
     }
 }

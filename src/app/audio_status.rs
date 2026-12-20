@@ -47,8 +47,18 @@ impl App {
                     self.handle_track_changed(url, title);
                 }
                 AudioStatus::Playing => {
+                    let was_recovering = self.playback.reconnect.attempt() > 0
+                        || self.playback.diagnostics.reconnect_attempts > 0;
+                    self.playback.view.intentional_stop = false;
                     self.playback.view.state = PlaybackState::Playing;
                     self.playback.reconnect.disarm();
+                    self.playback.diagnostics.reconnect_attempts = 0;
+                    if was_recovering {
+                        self.playback.diagnostics.auto_recoveries =
+                            self.playback.diagnostics.auto_recoveries.saturating_add(1);
+                        self.playback.diagnostics.last_recovery =
+                            Some("Recovered playback automatically".to_string());
+                    }
                     if let Some(url) = self.playback.view.playing_url.clone() {
                         if self.library.mark_station_success(&url, unix_now_string()) {
                             self.mark_library_dirty();
@@ -106,6 +116,14 @@ impl App {
                 } => {
                     self.rollback_failed_output_device(requested, active, error);
                 }
+                AudioStatus::DeviceDisconnected => {
+                    self.playback.view.state = PlaybackState::Paused;
+                    self.playback.elapsed_timer.pause();
+                    self.playback.reconnect.disarm();
+                    self.playback.diagnostics.last_event =
+                        Some("Audio output device disconnected (paused)".to_string());
+                    self.set_info_notice("Audio device disconnected - playback paused");
+                }
             }
         }
     }
@@ -147,13 +165,19 @@ impl App {
     }
 
     pub(super) fn handle_track_changed(&mut self, url: String, title: String) {
-        if !self
+        let matches_primary = self
             .playback
             .view
             .playing_url
             .as_deref()
-            .is_some_and(|playing_url| station_url_matches(playing_url, &url))
-        {
+            .is_some_and(|playing_url| station_url_matches(playing_url, &url));
+        let matches_backup = self.now_playing().is_some_and(|station| {
+            station
+                .stream_urls()
+                .into_iter()
+                .any(|candidate| station_url_matches(candidate, &url))
+        });
+        if !matches_primary && !matches_backup {
             return;
         }
 
@@ -207,25 +231,32 @@ impl App {
             self.playback.diagnostics.buffer_seconds = 0;
             self.playback.diagnostics.last_event = Some("Playback stopped".to_string());
             self.playback.reconnect.disarm();
-        } else if let Some(url) = self.playback.view.playing_url.clone() {
+        } else if let Some(url) = self.active_stream_url() {
             self.playback.reconnect.arm(url, std::time::Instant::now());
+            self.playback.diagnostics.last_event =
+                Some("Stream ended unexpectedly; reconnecting".to_string());
+            self.playback.diagnostics.last_recovery =
+                Some("Queued automatic reconnect".to_string());
             self.playback.view.state = PlaybackState::Connecting;
         }
     }
 
     fn handle_audio_error(&mut self, error: String) {
         let retryable = !is_permanent_failure(&error);
-        if let Some(url) = self.playback.view.playing_url.clone() {
+        if let Some(primary_url) = self.playback.view.playing_url.clone() {
+            let reconnect_url = self
+                .active_stream_url()
+                .unwrap_or_else(|| primary_url.clone());
             if retryable {
                 self.playback
                     .reconnect
-                    .arm(url.clone(), std::time::Instant::now());
+                    .arm(reconnect_url, std::time::Instant::now());
             } else {
                 self.playback.reconnect.disarm();
             }
             if self
                 .library
-                .mark_station_failure(&url, unix_now_string(), &error)
+                .mark_station_failure(&primary_url, unix_now_string(), &error)
             {
                 self.mark_library_dirty();
             }
@@ -553,5 +584,105 @@ mod tests {
         app.handle_track_changed(station_url.to_string(), String::new());
 
         assert_eq!(app.notifier.notification_count(), 0);
+    }
+
+    #[test]
+    fn playing_status_increments_auto_recoveries_only_when_recovering_from_reconnect() {
+        let st = crate::radio::Station::basic(
+            "Recovery FM",
+            "https://recovery.example/live.mp3",
+            "Jazz",
+            "US",
+            128,
+        );
+        let mut app = App::new(crate::favorites::Library::in_memory(vec![st]));
+        app.playback.view.playing_url = Some("https://recovery.example/live.mp3".to_string());
+
+        // Normal initial play -> auto_recoveries stays 0
+        let mock = crate::audio::MockAudioSink::new();
+        mock.statuses.borrow_mut().push_back(AudioStatus::Playing);
+        app.playback.audio = Box::new(mock);
+        app.poll_audio_status();
+        assert_eq!(app.playback.diagnostics.auto_recoveries, 0);
+        assert_eq!(app.playback.diagnostics.reconnect_attempts, 0);
+
+        // Simulate reconnect in progress -> Playing arrives -> auto_recoveries increments to 1
+        app.playback.diagnostics.reconnect_attempts = 2;
+        let mock2 = crate::audio::MockAudioSink::new();
+        mock2.statuses.borrow_mut().push_back(AudioStatus::Playing);
+        app.playback.audio = Box::new(mock2);
+        app.poll_audio_status();
+        assert_eq!(app.playback.diagnostics.auto_recoveries, 1);
+        assert_eq!(app.playback.diagnostics.reconnect_attempts, 0);
+        assert_eq!(
+            app.playback.diagnostics.last_recovery.as_deref(),
+            Some("Recovered playback automatically")
+        );
+    }
+
+    #[test]
+    fn track_changed_from_backup_mirror_url_updates_current_track() {
+        let mut st = crate::radio::Station::basic(
+            "Mirror FM",
+            "https://primary.example/live.mp3",
+            "Synthwave",
+            "US",
+            128,
+        );
+        st.backup_urls = vec!["https://backup.example/live.mp3".to_string()];
+        let mut app = App::new(crate::favorites::Library::in_memory(vec![st]));
+        app.playback.view.playing_url = Some("https://primary.example/live.mp3".to_string());
+        app.playback.active_stream_url_index = 1;
+
+        let mock = crate::audio::MockAudioSink::new();
+        mock.statuses
+            .borrow_mut()
+            .push_back(AudioStatus::TrackChanged {
+                url: "https://backup.example/live.mp3".to_string(),
+                title: "Timecop1983 - On the Run".to_string(),
+            });
+        app.playback.audio = Box::new(mock);
+
+        app.poll_audio_status();
+        assert_eq!(
+            app.playback.view.current_track.as_deref(),
+            Some("Timecop1983 - On the Run")
+        );
+    }
+
+    #[test]
+    fn device_disconnected_pauses_playback_and_disarms_reconnect() {
+        let st = crate::radio::Station::basic(
+            "Headphone FM",
+            "https://headphones.example/live.mp3",
+            "Ambient",
+            "DE",
+            192,
+        );
+        let mut app = App::new(crate::favorites::Library::in_memory(vec![st]));
+        app.playback.view.playing_url = Some("https://headphones.example/live.mp3".to_string());
+        app.playback.view.state = PlaybackState::Playing;
+        app.playback.reconnect.arm(
+            "https://headphones.example/live.mp3".to_string(),
+            std::time::Instant::now(),
+        );
+
+        let mock = crate::audio::MockAudioSink::new();
+        mock.statuses
+            .borrow_mut()
+            .push_back(AudioStatus::DeviceDisconnected);
+        app.playback.audio = Box::new(mock);
+
+        app.poll_audio_status();
+        assert_eq!(app.playback.view.state, PlaybackState::Paused);
+        assert!(app
+            .playback
+            .reconnect
+            .next_retry_in_secs(std::time::Instant::now())
+            .is_none());
+        assert!(matches!(
+            app.ui.notice.current.as_ref(),
+            Some(crate::app::types::AppNotice::Info(msg)) if msg.contains("disconnected")
+        ));
     }
 }

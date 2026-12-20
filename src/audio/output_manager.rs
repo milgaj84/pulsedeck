@@ -27,7 +27,13 @@ impl OutputManager {
 
     pub(super) fn ensure_open(&mut self) -> Result<&OutputStreamHandle, EngineError> {
         if self.handle.is_none() {
-            let selection = open_output_stream(self.preferred_device.as_deref())
+            let preferred = self.preferred_device.as_deref();
+            let selection = super::panic_guard::run_quiet(|| open_output_stream(preferred))
+                .map_err(|()| {
+                    EngineError::Output(
+                        "audio output backend panicked while opening device".to_string(),
+                    )
+                })?
                 .map_err(EngineError::Output)?;
             self.stream = Some(selection.stream);
             self.handle = Some(selection.handle);
@@ -54,7 +60,13 @@ impl OutputManager {
         }
 
         let selection =
-            open_output_stream_strict(normalized.as_deref()).map_err(EngineError::Output)?;
+            super::panic_guard::run_quiet(|| open_output_stream_strict(normalized.as_deref()))
+                .map_err(|()| {
+                    EngineError::Output(
+                        "audio output backend panicked while switching device".to_string(),
+                    )
+                })?
+                .map_err(EngineError::Output)?;
 
         self.sink = None;
         self.handle = Some(selection.handle);
@@ -72,14 +84,23 @@ impl OutputManager {
     pub(super) fn reopen(&mut self) -> Result<(), EngineError> {
         self.recovery_retries = self.recovery_retries.saturating_add(1);
 
-        let selection =
-            open_output_stream(self.preferred_device.as_deref()).map_err(EngineError::Output)?;
+        let preferred = self.preferred_device.as_deref();
+        let selection = super::panic_guard::run_quiet(|| open_output_stream(preferred))
+            .map_err(|()| {
+                EngineError::Output(
+                    "audio output backend panicked while reopening device".to_string(),
+                )
+            })?
+            .map_err(EngineError::Output)?;
 
         self.sink = None;
         self.handle = Some(selection.handle);
         self.stream = Some(selection.stream);
-        self.recovery_retries = 0;
         Ok(())
+    }
+
+    pub(super) fn reset_recovery_retries(&mut self) {
+        self.recovery_retries = 0;
     }
 
     pub(super) fn attach(&mut self, source: DecodedSource) -> Result<(), EngineError> {
@@ -88,7 +109,10 @@ impl OutputManager {
             EngineError::Output("output handle lost after ensure_open".to_string())
         })?;
 
-        let sink = Sink::try_new(handle)
+        let sink = super::panic_guard::run_quiet(|| Sink::try_new(handle))
+            .map_err(|()| {
+                EngineError::Output("audio output backend panicked while creating sink".to_string())
+            })?
             .map_err(|error| EngineError::Output(format!("failed to create sink: {error}")))?;
         sink.append(source);
         self.sink = Some(sink);

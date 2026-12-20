@@ -60,3 +60,33 @@ fn find_case_insensitive_char_index(value: &str, query: &str) -> Option<usize> {
     let byte_index = value_lower.find(&query_lower)?;
     Some(value_lower[..byte_index].chars().count())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_station_name_keeps_short_names_intact() {
+        assert_eq!(
+            truncate_station_name("Radio Belgrade", None, 20),
+            "Radio Belgrade"
+        );
+    }
+
+    #[test]
+    fn truncate_station_name_centers_late_search_match() {
+        let out = truncate_station_name(
+            "International Classical Symphony Orchestra Broadcast",
+            Some("Orchestra"),
+            20,
+        );
+        assert!(out.starts_with('…'));
+        assert!(out.contains("Orchestra"));
+    }
+
+    #[test]
+    fn truncate_station_name_handles_unicode_and_tiny_widths() {
+        assert_eq!(truncate_station_name("Radio Čačak", Some("Čačak"), 1), "…");
+        assert_eq!(truncate_station_name("Radio Čačak", Some("Čačak"), 2), "…");
+    }
+}

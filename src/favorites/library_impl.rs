@@ -21,9 +21,11 @@ impl Library {
         let mut warnings = Vec::new();
         let (stations, settings, _) =
             read_library_file_or_fallback(path, &MissingLibraryPolicy::Empty, &mut warnings);
+        let eq_profiles = stations.iter().filter(|s| s.eq_bands.is_some()).count();
         LibrarySummary {
             stations: stations.len(),
             favorites: settings.favorites.len(),
+            eq_profiles,
             warnings,
         }
     }
@@ -39,7 +41,7 @@ impl Library {
         let mut load_warnings = Vec::new();
 
         let (stations, settings, should_save_seed) = match path.as_ref() {
-            Some(path) if path.exists() => {
+            Some(path) if std::fs::symlink_metadata(path).is_ok() => {
                 read_library_file_or_fallback(path, &policy, &mut load_warnings)
             }
             _ => fallback_for_missing_library(&policy),

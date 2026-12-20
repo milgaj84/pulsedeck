@@ -112,6 +112,19 @@ fn newer_library_version_loads_with_warning() {
 }
 
 #[test]
+fn normalize_loaded_station_clamps_eq_bands_and_trims_eq_preset_and_favicon() {
+    let mut s = Station::basic("Test", "https://example.com/live", "Rock", "US", 128);
+    s.favicon = "  https://example.com/icon.png  ".to_string();
+    s.eq_preset = Some("   ".to_string());
+    s.eq_bands = Some([-99, -12, 0, 12, 120]);
+
+    let cleaned = normalize_loaded_station(s);
+    assert_eq!(cleaned.favicon, "https://example.com/icon.png");
+    assert_eq!(cleaned.eq_preset, None);
+    assert_eq!(cleaned.eq_bands, Some([-12, -12, 0, 12, 12]));
+}
+
+#[test]
 fn library_file_load_normalizes_station_metadata_without_saved_station_mirror() {
     let json = r#"{
             "version": 1,
@@ -806,4 +819,41 @@ fn backward_compatibility_missing_station_slots_and_favorites() {
     assert_eq!(settings.station_slots.get(1), None);
     assert!(settings.favorites.is_empty());
     assert!(warning.is_none());
+}
+
+#[test]
+fn enrich_matching_station_preserves_backup_urls_groups_and_stats() {
+    let mut existing = Station::basic(
+        "Nightride FM",
+        "https://stream.nightride.fm/nightride.m4a",
+        "Synthwave",
+        "US",
+        0,
+    );
+    existing.backup_urls = vec!["https://backup.nightride.fm/live.mp3".to_string()];
+    existing.custom_tags = vec!["coding".to_string(), "focus".to_string()];
+    existing.play_count = 42;
+    existing.listen_seconds = 3600;
+
+    let mut lib = Library::in_memory(vec![existing]);
+    let mut fresh = Station::basic(
+        "Nightride FM",
+        "https://stream.nightride.fm/nightride.m4a",
+        "Synthwave, Retrowave",
+        "US",
+        320,
+    );
+    fresh.station_uuid = Some("uuid-nightride".to_string());
+
+    assert!(lib.enrich_matching_station(&fresh));
+    let updated = &lib.stations[0];
+    assert_eq!(updated.bitrate, 320);
+    assert_eq!(updated.station_uuid.as_deref(), Some("uuid-nightride"));
+    assert_eq!(
+        updated.backup_urls,
+        vec!["https://backup.nightride.fm/live.mp3"]
+    );
+    assert_eq!(updated.custom_tags, vec!["coding", "focus"]);
+    assert_eq!(updated.play_count, 42);
+    assert_eq!(updated.listen_seconds, 3600);
 }

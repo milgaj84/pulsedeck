@@ -1,10 +1,11 @@
 use super::ac3::Ac3Backend;
 use super::adts_stream::AdtsStream;
 use super::codec::{detect_codec, CodecDetection, CodecHint};
+use super::equalizer::{EqControl, Equalizer};
 use super::hls;
 use super::loudness::{LevelControl, Leveller};
 use super::panic_guard;
-use super::pcm_source::{FailureSink, FrameBackend, PcmSource};
+use super::pcm_source::{FailureSink, FrameBackend, HeartbeatProcessor, PcmSource};
 use super::stream_source::StreamSource;
 use super::symphonia_backend::SymphoniaBackend;
 use super::types::{
@@ -37,10 +38,24 @@ const PROBE_MAX_TIME: Duration = Duration::from_secs(20);
 pub(super) struct DecodePipeline;
 
 impl DecodePipeline {
+    #[cfg(test)]
     pub(super) fn build<R: Read + Send + 'static>(
         reader: R,
         sample_buffer: Arc<Mutex<VecDeque<f32>>>,
         level: Option<Arc<LevelControl>>,
+        eq: Option<Arc<EqControl>>,
+        detection: CodecDetection,
+        failures: Option<FailureSink>,
+    ) -> Result<(DecodedSource, StreamFormat), EngineError> {
+        Self::build_with_heartbeat(reader, sample_buffer, level, eq, None, detection, failures)
+    }
+
+    pub(super) fn build_with_heartbeat<R: Read + Send + 'static>(
+        reader: R,
+        sample_buffer: Arc<Mutex<VecDeque<f32>>>,
+        level: Option<Arc<LevelControl>>,
+        eq: Option<Arc<EqControl>>,
+        heartbeat: Option<Arc<AtomicU64>>,
         detection: CodecDetection,
         failures: Option<FailureSink>,
     ) -> Result<(DecodedSource, StreamFormat), EngineError> {
@@ -61,11 +76,13 @@ impl DecodePipeline {
         let opened = panic_guard::run_quiet(|| match detection.hint {
             // Symphonia has no AC-3 decoder; these go to their own backend.
             CodecHint::Ac3 | CodecHint::Eac3 => {
-                open_pcm(Ok(Ac3Backend::new(reader)), level, failures)
+                open_pcm(Ok(Ac3Backend::new(reader)), level, eq, heartbeat, failures)
             }
             _ => open_pcm(
                 SymphoniaBackend::open(ReadWrapper::new(reader).with_probe_limit(limit), extension),
                 level,
+                eq,
+                heartbeat,
                 failures,
             ),
         });
@@ -103,14 +120,22 @@ type Opened = (Box<dyn Source<Item = f32> + Send>, u32, u16);
 fn open_pcm<B: FrameBackend + 'static>(
     backend: Result<B, String>,
     level: Option<Arc<LevelControl>>,
+    eq: Option<Arc<EqControl>>,
+    heartbeat: Option<Arc<AtomicU64>>,
     failures: Option<FailureSink>,
 ) -> Result<Opened, String> {
     let mut source = PcmSource::new(backend?)?;
     if let Some(sink) = failures {
         source = source.with_failure_sink(sink);
     }
+    if let Some(eq) = eq {
+        source = source.with_processor(Box::new(Equalizer::new(eq)));
+    }
     if let Some(level) = level {
         source = source.with_processor(Box::new(Leveller::new(level)));
+    }
+    if let Some(hb) = heartbeat {
+        source = source.with_processor(Box::new(HeartbeatProcessor(hb)));
     }
     let (rate, channels) = (source.sample_rate(), source.channels());
     Ok((Box::new(source), rate, channels))
@@ -364,6 +389,215 @@ fn hls_context<'a>(
     }
 }
 
+const MAX_HTTP_REDIRECTS: usize = 5;
+const MAX_PLAYLIST_MIRRORS: usize = 5;
+const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(350);
+
+fn build_stream_http_client() -> Result<reqwest::blocking::Client, reqwest::Error> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        let scheme = attempt.url().scheme().to_string();
+        if scheme != "http" && scheme != "https" {
+            return attempt.error(format!("blocked redirect to unsupported scheme: {scheme}"));
+        }
+        if attempt.previous().len() >= MAX_HTTP_REDIRECTS {
+            return attempt.error(format!("too many redirects (limit {MAX_HTTP_REDIRECTS})"));
+        }
+        attempt.follow()
+    });
+
+    // Reqwest blocking responses apply this timeout independently to every body
+    // read, so continuous healthy streams are not limited to eight seconds total.
+    reqwest::blocking::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(STREAM_READ_TIMEOUT)
+        .redirect(redirect_policy)
+        .user_agent(format!("PulseDeck/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
+fn is_transient_http_status(code: u16) -> bool {
+    matches!(code, 502..=504)
+}
+
+fn is_transient_connect_error(error: &reqwest::Error) -> bool {
+    if error.is_redirect() {
+        return false;
+    }
+    let msg = error.to_string().to_ascii_lowercase();
+    msg.contains("connection reset")
+        || msg.contains("broken pipe")
+        || msg.contains("unexpected eof")
+        || msg.contains("incomplete message")
+}
+
+fn sleep_while_active(duration: Duration, generation: Generation, active: &Arc<AtomicU64>) -> bool {
+    let step = Duration::from_millis(50);
+    let started = Instant::now();
+    while started.elapsed() < duration {
+        if !guard_active(generation, active) {
+            return false;
+        }
+        let rem = duration.saturating_sub(started.elapsed());
+        std::thread::sleep(rem.min(step));
+    }
+    guard_active(generation, active)
+}
+
+fn send_with_transient_retry(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    metadata_enabled: bool,
+    generation: Generation,
+    active_generation: &Arc<AtomicU64>,
+) -> Result<reqwest::blocking::Response, EngineError> {
+    for attempt in 0..2u8 {
+        if !guard_active(generation, active_generation) {
+            return Err(EngineError::Abandoned);
+        }
+        let mut req = client.get(url);
+        if metadata_enabled {
+            req = req.header("Icy-MetaData", "1");
+        }
+        match req.send() {
+            Ok(response) => {
+                let code = response.status().as_u16();
+                if response.status().is_success() {
+                    return Ok(response);
+                }
+                if attempt == 0 && is_transient_http_status(code) {
+                    if !sleep_while_active(TRANSIENT_RETRY_DELAY, generation, active_generation) {
+                        return Err(EngineError::Abandoned);
+                    }
+                    continue;
+                }
+                return Err(EngineError::Http(code));
+            }
+            Err(error) => {
+                if attempt == 0 && is_transient_connect_error(&error) {
+                    if !sleep_while_active(TRANSIENT_RETRY_DELAY, generation, active_generation) {
+                        return Err(EngineError::Abandoned);
+                    }
+                    continue;
+                }
+                let message = if error.is_timeout() {
+                    format!(
+                        "connection or response headers timed out after {} seconds",
+                        STREAM_READ_TIMEOUT.as_secs()
+                    )
+                } else {
+                    format!("could not connect: {error}")
+                };
+                return Err(EngineError::Connect(message));
+            }
+        }
+    }
+    Err(EngineError::Connect(
+        "could not connect to stream".to_string(),
+    ))
+}
+
+fn is_html_content_type(content_type: &str) -> bool {
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    ct == "text/html" || ct == "application/xhtml+xml"
+}
+
+pub(crate) fn body_looks_like_html(prefix: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(&prefix[..prefix.len().min(512)]);
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<!doctype html") || lower.starts_with("<html")
+}
+
+fn looks_like_stream_playlist(content_type: &str, url: &str, prefix: &[u8]) -> bool {
+    if hls::looks_like_hls(content_type, url) || hls::looks_like_playlist(prefix) {
+        return false;
+    }
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        ct.as_str(),
+        "audio/x-scpls" | "application/pls+xml" | "audio/x-mpegurl" | "audio/mpegurl"
+    ) {
+        return true;
+    }
+    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    if path.ends_with(".pls") || path.ends_with(".m3u") {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&prefix[..prefix.len().min(512)]);
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("[playlist]") || (lower.starts_with("#extm3u") && !lower.contains("#ext-x-"))
+}
+
+fn extract_playlist_stream_urls(body: &[u8], base_url: &str) -> Vec<String> {
+    let text = String::from_utf8_lossy(body);
+    let base = reqwest::Url::parse(base_url).ok();
+    let mut urls = Vec::new();
+
+    let push_candidate = |raw: &str, urls: &mut Vec<String>| {
+        if urls.len() >= MAX_PLAYLIST_MIRRORS {
+            return;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let resolved = reqwest::Url::parse(trimmed)
+            .ok()
+            .or_else(|| base.as_ref().and_then(|b| b.join(trimmed).ok()));
+        if let Some(parsed) = resolved {
+            if matches!(parsed.scheme(), "http" | "https") {
+                let s = parsed.to_string();
+                if !urls.contains(&s) {
+                    urls.push(s);
+                }
+            }
+        }
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        let is_http_url = trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || trimmed
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        if !is_http_url {
+            if let Some((key, val)) = trimmed.split_once('=') {
+                let k = key.trim();
+                // Treat as a PLS key=value line only when the key is a plain identifier
+                // (not a relative URL containing `?token=...`).
+                if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    let lower = k.to_ascii_lowercase();
+                    if lower.starts_with("file")
+                        && lower.len() > 4
+                        && lower[4..].chars().all(|c| c.is_ascii_digit())
+                    {
+                        push_candidate(val, &mut urls);
+                    }
+                    continue;
+                }
+            }
+        }
+        push_candidate(trimmed, &mut urls);
+    }
+    urls
+}
+
 /// Connect, prebuffer, classify, and construct one decoded stream source.
 pub(super) fn run_worker(
     request: ConnectRequest,
@@ -377,14 +611,7 @@ pub(super) fn run_worker(
         return;
     }
 
-    // Reqwest blocking responses apply this timeout independently to every body
-    // read, so continuous healthy streams are not limited to eight seconds total.
-    let client = match reqwest::blocking::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(STREAM_READ_TIMEOUT)
-        .user_agent(format!("PulseDeck/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-    {
+    let client = match build_stream_http_client() {
         Ok(client) => client,
         Err(error) => {
             send_failure(
@@ -396,36 +623,42 @@ pub(super) fn run_worker(
         }
     };
 
-    let mut http_request = client.get(&request.url);
-    if request.options.metadata_enabled {
-        http_request = http_request.header("Icy-MetaData", "1");
-    }
-
-    let response = match http_request.send() {
-        Ok(response) => response,
-        Err(error) => {
-            let message = if error.is_timeout() {
-                format!(
-                    "connection or response headers timed out after {} seconds",
-                    STREAM_READ_TIMEOUT.as_secs()
-                )
-            } else {
-                format!("could not connect: {error}")
-            };
-            send_failure(&event_tx, generation, EngineError::Connect(message));
-            return;
+    if let Err(error) = run_worker_for_url(
+        &client,
+        &request,
+        &request.url,
+        true,
+        &event_tx,
+        &active_generation,
+        &sample_buffer,
+    ) {
+        match error {
+            EngineError::Abandoned => send_abandoned(&event_tx, generation),
+            other => send_failure(&event_tx, generation, other),
         }
-    };
-
-    if !guard_active(generation, &active_generation) {
-        send_abandoned(&event_tx, generation);
-        return;
     }
+}
 
-    let status = response.status();
-    if !status.is_success() {
-        send_failure(&event_tx, generation, EngineError::Http(status.as_u16()));
-        return;
+fn run_worker_for_url(
+    client: &reqwest::blocking::Client,
+    request: &ConnectRequest,
+    url: &str,
+    allow_playlist_resolve: bool,
+    event_tx: &mpsc::Sender<EngineEvent>,
+    active_generation: &Arc<AtomicU64>,
+    sample_buffer: &Arc<Mutex<VecDeque<f32>>>,
+) -> Result<(), EngineError> {
+    let generation = request.generation;
+    let response = send_with_transient_retry(
+        client,
+        url,
+        request.options.metadata_enabled,
+        generation,
+        active_generation,
+    )?;
+
+    if !guard_active(generation, active_generation) {
+        return Err(EngineError::Abandoned);
     }
 
     let metaint = if request.options.metadata_enabled {
@@ -447,70 +680,79 @@ pub(super) fn run_worker(
         .to_string();
     let final_url = response.url().as_str().to_string();
 
+    if is_html_content_type(&content_type) {
+        return Err(EngineError::Connect(
+            "station returned a web page instead of audio (possible captive portal or broken link)"
+                .to_string(),
+        ));
+    }
+
     if hls::looks_like_hls(&content_type, &final_url) {
-        let body = match hls::read_capped(response, hls::MAX_PLAYLIST_BODY) {
-            Ok(body) => body,
-            Err(error) => {
-                send_failure(
-                    &event_tx,
-                    generation,
-                    EngineError::Connect(format!("could not read HLS playlist: {}", error.0)),
-                );
-                return;
-            }
-        };
+        let body = hls::read_capped(response, hls::MAX_PLAYLIST_BODY).map_err(|error| {
+            EngineError::Connect(format!("could not read HLS playlist: {}", error.0))
+        })?;
         hls::run(
             hls_context(
-                client,
-                &request,
-                &event_tx,
-                &active_generation,
-                sample_buffer,
+                client.clone(),
+                request,
+                event_tx,
+                active_generation,
+                Arc::clone(sample_buffer),
             ),
             &final_url,
             body,
         );
-        return;
+        return Ok(());
+    }
+
+    if allow_playlist_resolve && looks_like_stream_playlist(&content_type, &final_url, &[]) {
+        let body = hls::read_capped(response, hls::MAX_PLAYLIST_BODY).map_err(|error| {
+            EngineError::Connect(format!("could not read stream playlist: {}", error.0))
+        })?;
+        return connect_from_playlist_mirrors(
+            client,
+            request,
+            &final_url,
+            &body,
+            event_tx,
+            active_generation,
+            sample_buffer,
+        );
     }
 
     let mut stream = StreamSource::new(
         response,
         metaint,
         generation,
-        Arc::clone(&active_generation),
+        Arc::clone(active_generation),
         event_tx.clone(),
     );
 
-    let prebuffer = match fill_prebuffer(&mut stream, &request, &event_tx, &active_generation) {
+    let prebuffer = match fill_prebuffer(&mut stream, request, event_tx, active_generation) {
         Ok(prebuffer) => prebuffer,
-        Err(PrebufferFailure::Abandoned) => {
-            send_abandoned(&event_tx, generation);
-            return;
-        }
+        Err(PrebufferFailure::Abandoned) => return Err(EngineError::Abandoned),
         Err(PrebufferFailure::Timeout) => {
-            send_failure(
-                &event_tx,
-                generation,
-                EngineError::Connect(format!(
-                    "stream read timed out while buffering after {} seconds",
-                    request.prebuffer.fill_timeout.as_secs()
-                )),
-            );
-            return;
+            return Err(EngineError::Connect(format!(
+                "stream read timed out while buffering after {} seconds",
+                request.prebuffer.fill_timeout.as_secs()
+            )));
         }
         Err(PrebufferFailure::Read(error)) => {
-            send_failure(
-                &event_tx,
-                generation,
-                EngineError::Connect(format!("stream read failed while buffering: {error}")),
-            );
-            return;
+            return Err(EngineError::Connect(format!(
+                "stream read failed while buffering: {error}"
+            )));
         }
     };
 
-    if !guard_active(generation, &active_generation) {
-        send_abandoned(&event_tx, generation);
-        return;
+    if !guard_active(generation, active_generation) {
+        return Err(EngineError::Abandoned);
+    }
+
+    if body_looks_like_html(&prebuffer) {
+        return Err(EngineError::Connect(
+            "station returned a web page instead of audio (possible captive portal or broken link)"
+                .to_string(),
+        ));
     }
 
     if hls::looks_like_playlist(&prebuffer) {
@@ -518,20 +760,51 @@ pub(super) fn run_worker(
         let mut body = prebuffer;
         if body.len() < hls::MAX_PLAYLIST_BODY {
             let room = (hls::MAX_PLAYLIST_BODY - body.len()) as u64;
-            let _ = stream.by_ref().take(room).read_to_end(&mut body);
+            if let Err(err) = stream.by_ref().take(room).read_to_end(&mut body) {
+                if is_abandoned_error(&err) {
+                    return Err(EngineError::Abandoned);
+                }
+                return Err(EngineError::Connect(format!(
+                    "failed to read playlist body: {err}"
+                )));
+            }
         }
         hls::run(
             hls_context(
-                client,
-                &request,
-                &event_tx,
-                &active_generation,
-                sample_buffer,
+                client.clone(),
+                request,
+                event_tx,
+                active_generation,
+                Arc::clone(sample_buffer),
             ),
             &final_url,
             body,
         );
-        return;
+        return Ok(());
+    }
+
+    if allow_playlist_resolve && looks_like_stream_playlist(&content_type, &final_url, &prebuffer) {
+        let mut body = prebuffer;
+        if body.len() < hls::MAX_PLAYLIST_BODY {
+            let room = (hls::MAX_PLAYLIST_BODY - body.len()) as u64;
+            if let Err(err) = stream.by_ref().take(room).read_to_end(&mut body) {
+                if is_abandoned_error(&err) {
+                    return Err(EngineError::Abandoned);
+                }
+                return Err(EngineError::Connect(format!(
+                    "failed to read playlist body: {err}"
+                )));
+            }
+        }
+        return connect_from_playlist_mirrors(
+            client,
+            request,
+            &final_url,
+            &body,
+            event_tx,
+            active_generation,
+            sample_buffer,
+        );
     }
 
     let detection = detect_codec(&prebuffer, &content_type, &final_url);
@@ -543,16 +816,64 @@ pub(super) fn run_worker(
         Box::new(move |error| send_failure(&event_tx, generation, error))
     };
     let level = Some(Arc::clone(&request.options.level));
-    match DecodePipeline::build(chained, sample_buffer, level, detection, Some(failures)) {
+    let eq = Some(Arc::clone(&request.options.eq));
+    let heartbeat = Some(Arc::clone(&request.options.playback_heartbeat));
+    match DecodePipeline::build_with_heartbeat(
+        chained,
+        Arc::clone(sample_buffer),
+        level,
+        eq,
+        heartbeat,
+        detection,
+        Some(failures),
+    ) {
         Ok((source, format)) => {
             let _ = event_tx.send(EngineEvent::Connected {
                 generation,
                 source,
                 format,
             });
+            Ok(())
         }
-        Err(error) => send_failure(&event_tx, generation, error),
+        Err(error) => Err(error),
     }
+}
+
+fn connect_from_playlist_mirrors(
+    client: &reqwest::blocking::Client,
+    request: &ConnectRequest,
+    playlist_url: &str,
+    body: &[u8],
+    event_tx: &mpsc::Sender<EngineEvent>,
+    active_generation: &Arc<AtomicU64>,
+    sample_buffer: &Arc<Mutex<VecDeque<f32>>>,
+) -> Result<(), EngineError> {
+    let mirrors = extract_playlist_stream_urls(body, playlist_url);
+    if mirrors.is_empty() {
+        return Err(EngineError::Connect(
+            "stream playlist contained no playable HTTP/HTTPS URLs".to_string(),
+        ));
+    }
+    let mut last_error = EngineError::Connect("no playlist mirror succeeded".to_string());
+    for mirror in mirrors {
+        if !guard_active(request.generation, active_generation) {
+            return Err(EngineError::Abandoned);
+        }
+        match run_worker_for_url(
+            client,
+            request,
+            &mirror,
+            false,
+            event_tx,
+            active_generation,
+            sample_buffer,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(EngineError::Abandoned) => return Err(EngineError::Abandoned),
+            Err(err) => last_error = err,
+        }
+    }
+    Err(last_error)
 }
 
 #[cfg(test)]
@@ -709,6 +1030,7 @@ mod tests {
             Cursor::new(bytes),
             sample_buffer,
             None,
+            None,
             detection(CodecHint::Mp3, CodecSource::MagicBytes),
             None,
         );
@@ -722,6 +1044,7 @@ mod tests {
         let result = DecodePipeline::build(
             Cursor::new(vec![0_u8; 32]),
             sample_buffer,
+            None,
             None,
             detection(CodecHint::Mp3, CodecSource::ContentType),
             None,
@@ -744,6 +1067,7 @@ mod tests {
             DecodePipeline::build(
                 Cursor::new(vec![0_u8; 32]),
                 sample_buffer_clone,
+                None,
                 None,
                 detection(CodecHint::Unknown, CodecSource::Unknown),
                 None,
@@ -1024,6 +1348,7 @@ mod tests {
                 Cursor::new(bytes.to_vec()),
                 Arc::new(Mutex::new(VecDeque::new())),
                 None,
+                None,
                 detect_codec(bytes, "", ""),
                 None,
             )
@@ -1059,6 +1384,7 @@ mod tests {
                 Cursor::new(bytes.clone()),
                 Arc::new(Mutex::new(VecDeque::new())),
                 level,
+                None,
                 detect_codec(&bytes, "", ""),
                 None,
             )
@@ -1133,6 +1459,7 @@ mod tests {
             let result = DecodePipeline::build(
                 Endless(Arc::clone(&read)),
                 Arc::new(Mutex::new(VecDeque::new())),
+                None,
                 None,
                 detect_codec(&[0u8; 64], "audio/aac", ""),
                 None,
@@ -1338,6 +1665,7 @@ mod tests {
                 Cursor::new(stream),
                 Arc::new(Mutex::new(VecDeque::new())),
                 None,
+                None,
                 detect_codec(AC3, "", ""),
                 Some(sink),
             )
@@ -1386,5 +1714,268 @@ mod tests {
                 "expected a connection"
             );
         }
+    }
+
+    #[test]
+    fn transient_503_recovers_silently_on_retry() {
+        use super::super::test_http::{Response, TestServer};
+
+        const OGG: &[u8] = include_bytes!("testdata/tone.ogg");
+
+        let server = TestServer::start(vec![(
+            "/flaky.ogg",
+            Box::new(move |hit| {
+                if hit == 1 {
+                    Response::status(503)
+                } else {
+                    Response::ok("audio/ogg", OGG.to_vec())
+                }
+            }),
+        )]);
+
+        let (tx, rx) = mpsc::channel();
+        let active = Arc::new(AtomicU64::new(1));
+        let req = ConnectRequest::new(
+            1,
+            server.url("/flaky.ogg"),
+            PrebufferConfig {
+                min_bytes: 512,
+                max_bytes: 64 * 1024,
+                fill_timeout: Duration::from_secs(5),
+            },
+            PlaybackOptions::default(),
+        );
+        run_worker(req, tx, active, Arc::new(Mutex::new(VecDeque::new())));
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Connected { .. })),
+            "expected silent retry to connect (got {} events)",
+            events.len()
+        );
+        assert_eq!(server.hits("/flaky.ogg"), 2);
+    }
+
+    #[test]
+    fn pls_stream_resolves_and_falls_back_to_working_mirror() {
+        use super::super::test_http::{Response, TestServer};
+
+        const OGG: &[u8] = include_bytes!("testdata/tone.ogg");
+        let audio_server = TestServer::start(vec![
+            ("/dead.ogg", Box::new(|_| Response::status(500))),
+            (
+                "/live.ogg",
+                Box::new(|_| Response::ok("audio/ogg", OGG.to_vec())),
+            ),
+        ]);
+        let pls_body = format!(
+            "[playlist]\nNumberOfEntries=2\nFile1={}\nFile2={}\n",
+            audio_server.url("/dead.ogg"),
+            audio_server.url("/live.ogg")
+        );
+        let pls_server = TestServer::start(vec![(
+            "/radio.pls",
+            Box::new(move |_| Response::ok("audio/x-scpls", pls_body.as_bytes().to_vec())),
+        )]);
+
+        let (tx, rx) = mpsc::channel();
+        let active = Arc::new(AtomicU64::new(1));
+        let req = ConnectRequest::new(
+            1,
+            pls_server.url("/radio.pls"),
+            PrebufferConfig {
+                min_bytes: 512,
+                max_bytes: 64 * 1024,
+                fill_timeout: Duration::from_secs(5),
+            },
+            PlaybackOptions::default(),
+        );
+        run_worker(req, tx, active, Arc::new(Mutex::new(VecDeque::new())));
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Connected { .. })),
+            "expected .pls mirror fallback to connect (got {} events)",
+            events.len()
+        );
+    }
+
+    #[test]
+    fn m3u_non_hls_stream_resolves_to_audio_stream() {
+        use super::super::test_http::{Response, TestServer};
+
+        const OGG: &[u8] = include_bytes!("testdata/tone.ogg");
+        let audio_server = TestServer::start(vec![(
+            "/stream.ogg",
+            Box::new(|_| Response::ok("audio/ogg", OGG.to_vec())),
+        )]);
+        let m3u_body = format!(
+            "#EXTM3U\n#EXTINF:-1,Test Radio\n{}\n",
+            audio_server.url("/stream.ogg")
+        );
+        let m3u_server = TestServer::start(vec![(
+            "/station.m3u",
+            Box::new(move |_| Response::ok("audio/x-mpegurl", m3u_body.as_bytes().to_vec())),
+        )]);
+
+        let (tx, rx) = mpsc::channel();
+        let active = Arc::new(AtomicU64::new(1));
+        let req = ConnectRequest::new(
+            1,
+            m3u_server.url("/station.m3u"),
+            PrebufferConfig {
+                min_bytes: 512,
+                max_bytes: 64 * 1024,
+                fill_timeout: Duration::from_secs(5),
+            },
+            PlaybackOptions::default(),
+        );
+        run_worker(req, tx, active, Arc::new(Mutex::new(VecDeque::new())));
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Connected { .. })),
+            "expected .m3u stream to resolve and connect (got {} events)",
+            events.len()
+        );
+    }
+
+    #[test]
+    fn html_captive_portal_is_rejected_with_clear_error() {
+        use super::super::test_http::{Response, TestServer};
+
+        let server = TestServer::start(vec![(
+            "/stream",
+            Box::new(|_| {
+                Response::ok(
+                    "text/html; charset=utf-8",
+                    b"<html><body>Please sign in to Wi-Fi</body></html>".to_vec(),
+                )
+            }),
+        )]);
+
+        let (tx, rx) = mpsc::channel();
+        let active = Arc::new(AtomicU64::new(1));
+        let req = ConnectRequest::new(
+            1,
+            server.url("/stream"),
+            PrebufferConfig {
+                min_bytes: 512,
+                max_bytes: 64 * 1024,
+                fill_timeout: Duration::from_secs(5),
+            },
+            PlaybackOptions::default(),
+        );
+        run_worker(req, tx, active, Arc::new(Mutex::new(VecDeque::new())));
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                EngineEvent::Failed {
+                    error: EngineError::Connect(msg),
+                    ..
+                } if msg.contains("web page") && msg.contains("captive portal")
+            )),
+            "expected HTML captive portal rejection (got {} events)",
+            events.len()
+        );
+    }
+
+    #[test]
+    fn extract_playlist_stream_urls_filters_non_http_and_caps_mirrors() {
+        let pls = "[playlist]
+File1=file:///etc/passwd
+File2=http://mirror1.example/stream
+File3=https://mirror2.example/stream
+File4=http://mirror1.example/stream
+File5=https://mirror3.example/stream
+File6=https://mirror4.example/stream
+File7=https://mirror5.example/stream
+File8=https://mirror6.example/stream
+";
+        let urls =
+            extract_playlist_stream_urls(pls.as_bytes(), "https://radio.example/station.pls");
+        assert_eq!(urls.len(), MAX_PLAYLIST_MIRRORS);
+        assert_eq!(urls[0], "http://mirror1.example/stream");
+        assert!(!urls.iter().any(|u| u.starts_with("file://")));
+    }
+
+    #[test]
+    fn extract_playlist_stream_urls_preserves_query_string_and_relative_m3u_urls() {
+        let m3u = "\u{feff}#EXTM3U\n#EXTINF:-1,Tokenized Radio\nhttps://stream.example/live.aac?token=abc123&bitrate=192\nalt/mirror.mp3?key=xyz\n";
+        let urls =
+            extract_playlist_stream_urls(m3u.as_bytes(), "https://cdn.example/playlists/main.m3u");
+        assert_eq!(
+            urls,
+            vec![
+                "https://stream.example/live.aac?token=abc123&bitrate=192",
+                "https://cdn.example/playlists/alt/mirror.mp3?key=xyz",
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_playlist_stream_urls_ignores_pls_metadata_keys_and_bare_file_key() {
+        let pls = "[playlist]\nTitle1=My Station\nLength1=-1\nFile=https://invalid-no-index.example/a\nFile1=https://valid.example/live.mp3?auth=1\nNumberOfEntries=1\n";
+        let urls = extract_playlist_stream_urls(pls.as_bytes(), "https://radio.example/s.pls");
+        assert_eq!(urls, vec!["https://valid.example/live.mp3?auth=1"]);
+    }
+
+    #[test]
+    fn body_looks_like_html_handles_bom_and_doctype_case_insensitively() {
+        assert!(body_looks_like_html(
+            "\u{feff}  <!DOCTYPE HTML><html><body>Login</body></html>".as_bytes()
+        ));
+        assert!(body_looks_like_html(b"   <HTML><head></head></html>"));
+        assert!(!body_looks_like_html(b"OggS\x00\x02\x00\x00"));
+        assert!(!body_looks_like_html(
+            b"#EXTM3U\nhttps://example.com/a.mp3\n"
+        ));
+    }
+
+    #[test]
+    fn empty_pls_playlist_reports_clear_connect_error() {
+        use super::super::test_http::{Response, TestServer};
+
+        let server = TestServer::start(vec![(
+            "/empty.pls",
+            Box::new(|_| {
+                Response::ok("audio/x-scpls", b"[playlist]\nNumberOfEntries=0\n".to_vec())
+            }),
+        )]);
+
+        let (tx, rx) = mpsc::channel();
+        let active = Arc::new(AtomicU64::new(1));
+        let req = ConnectRequest::new(
+            1,
+            server.url("/empty.pls"),
+            PrebufferConfig {
+                min_bytes: 512,
+                max_bytes: 64 * 1024,
+                fill_timeout: Duration::from_secs(5),
+            },
+            PlaybackOptions::default(),
+        );
+        run_worker(req, tx, active, Arc::new(Mutex::new(VecDeque::new())));
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Failed { .. })));
+    }
+
+    #[test]
+    fn extract_playlist_stream_urls_does_not_panic_on_multibyte_utf8_at_byte_7() {
+        let playlist = "abcdef€=not-a-url\nabcdefg€=also-not\nhttps://valid.example/live.mp3\n";
+        let urls =
+            extract_playlist_stream_urls(playlist.as_bytes(), "https://base.example/list.m3u");
+        assert!(urls.iter().any(|u| u == "https://valid.example/live.mp3"));
     }
 }

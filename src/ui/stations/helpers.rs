@@ -176,3 +176,17 @@ fn empty_fallback<'a>(value: &'a str, fallback: &'a str) -> &'a str {
         value.trim()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_chip_handles_known_and_empty_codecs() {
+        let mut st = crate::radio::Station::basic("A", "https://a.fm/1", "Jazz", "US", 128);
+        st.codec = "MP3".to_string();
+        assert_eq!(codec_chip(&st), "MP3");
+        st.codec = String::new();
+        assert_eq!(codec_chip(&st), "codec ?");
+    }
+}

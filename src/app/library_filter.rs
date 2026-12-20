@@ -1,5 +1,5 @@
 use super::*;
-use crate::library_filter::{filter_stations, LIBRARY_FILTER_MAX_QUERY};
+use crate::library_filter::LIBRARY_FILTER_MAX_QUERY;
 
 impl App {
     pub(super) fn enter_library_filter(&mut self) {
@@ -21,7 +21,7 @@ impl App {
     }
 
     pub(super) fn library_filter_input(&mut self, c: char) {
-        if self.library_filter_query.len() >= LIBRARY_FILTER_MAX_QUERY {
+        if self.library_filter_query.chars().count() >= LIBRARY_FILTER_MAX_QUERY {
             return;
         }
         self.library_filter_query.push(c);
@@ -33,6 +33,11 @@ impl App {
         self.clamp_filter_selection();
     }
 
+    pub(super) fn library_filter_clear(&mut self) {
+        self.library_filter_query.clear();
+        self.clamp_filter_selection();
+    }
+
     pub(super) fn library_filter_confirm(&mut self) {
         let filtered = self.filtered_station_count();
         if filtered == 0 {
@@ -40,6 +45,7 @@ impl App {
         }
         self.play_selected();
         self.ui.input_mode = InputMode::Normal;
+        self.select_playing();
     }
 
     pub(super) fn library_filter_next(&mut self) {
@@ -56,8 +62,7 @@ impl App {
     }
 
     fn filtered_station_count(&self) -> usize {
-        let stations = &self.library.stations;
-        filter_stations(stations, &self.library_filter_query).len()
+        self.visible_count()
     }
 
     fn clamp_filter_selection(&mut self) {
@@ -247,5 +252,25 @@ mod tests {
         assert_eq!(app.ui.input_mode, InputMode::Normal);
         assert_eq!(app.ui.nav.selected, 1); // restored from snapshot
         assert_eq!(app.ui.display_mode, DisplayMode::Mini);
+    }
+
+    #[test]
+    fn library_filter_input_counts_unicode_chars_not_bytes() {
+        let mut app = test_app();
+        app.update(Action::EnterLibraryFilter);
+        app.library_filter_query = "č".repeat(LIBRARY_FILTER_MAX_QUERY - 1);
+
+        app.update(Action::LibraryFilterInput('ž'));
+        assert_eq!(
+            app.library_filter_query.chars().count(),
+            LIBRARY_FILTER_MAX_QUERY
+        );
+
+        app.update(Action::LibraryFilterInput('a'));
+        assert_eq!(
+            app.library_filter_query.chars().count(),
+            LIBRARY_FILTER_MAX_QUERY
+        );
+        assert!(app.library_filter_query.ends_with('ž'));
     }
 }

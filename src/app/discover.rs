@@ -79,14 +79,14 @@ impl App {
             }
             Err(message) => {
                 // Radio Browser failed — show notice only on first failure.
-                if self.radio_browser_status.mark_unavailable() {
+                let first_failure = self.radio_browser_status.mark_unavailable();
+                self.discover_results = Vec::new();
+                self.discover_cursor = 0;
+                if first_failure {
                     self.set_info_notice(
                         "Radio Browser is unavailable — showing saved library only",
                     );
-                }
-                self.discover_results = Vec::new();
-                self.discover_cursor = 0;
-                if !self.radio_browser_status.is_unavailable() {
+                } else {
                     self.set_error_notice(format!("Discover fetch failed: {message}"));
                 }
             }
@@ -125,6 +125,7 @@ impl App {
         self.library.settings.last_played_url = Some(station.url.clone());
         if self.send_audio_command(AudioCommand::Play(station.url)) {
             self.sync_volume();
+            self.sync_equalizer();
         }
 
         self.discover_results.clear();
@@ -532,5 +533,20 @@ mod tests {
                 "US stations should be excluded by config"
             );
         }
+    }
+
+    #[test]
+    fn second_discover_failure_sets_error_notice() {
+        let mut app = App::new(Library::in_memory(vec![]));
+        app.apply_discover_response(Err("timeout 1".to_string()));
+        assert!(matches!(
+            app.ui.notice.current.as_ref(),
+            Some(AppNotice::Info(_))
+        ));
+        app.apply_discover_response(Err("timeout 2".to_string()));
+        assert!(matches!(
+            app.ui.notice.current.as_ref(),
+            Some(AppNotice::Error(msg)) if msg.contains("timeout 2")
+        ));
     }
 }

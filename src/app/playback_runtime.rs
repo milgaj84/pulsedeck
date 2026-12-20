@@ -21,6 +21,18 @@ pub struct PlaybackRuntime {
     pub audio: Box<dyn AudioSink>,
     pub sample_buffer: Arc<Mutex<VecDeque<f32>>>,
     pub elapsed_timer: ElapsedTimer,
+    /// Smooth 1.0 -> 0.0 volume scale during the sleep timer's final 30s fade-out.
+    pub sleep_fade_factor: f32,
+    /// Index into `Station::stream_urls()` (0 = primary URL, 1.. = backup mirrors).
+    pub active_stream_url_index: usize,
+    /// Sub-second accumulator for active station `listen_seconds`.
+    pub listen_time_acc_ms: u64,
+    /// Whole seconds accumulated since last library dirty mark.
+    pub unsaved_listen_seconds: u64,
+    /// Queued non-blocking library health check request for the async runtime.
+    pub pending_library_check: Option<Vec<crate::radio::Station>>,
+    /// True while a background library health scan is currently running.
+    pub library_check_in_progress: bool,
 }
 
 impl PlaybackRuntime {
@@ -37,7 +49,8 @@ impl PlaybackRuntime {
             reconnect: Reconnect::new(
                 options.reconnect_max_attempts,
                 options.reconnect_backoff_seconds,
-            ),
+            )
+            .with_jitter(!cfg!(test)),
             diagnostics: PlaybackDiagnostics::new(
                 options.output_device,
                 options.metadata_enabled,
@@ -47,6 +60,12 @@ impl PlaybackRuntime {
             audio,
             sample_buffer,
             elapsed_timer: ElapsedTimer::new(),
+            sleep_fade_factor: 1.0,
+            active_stream_url_index: 0,
+            listen_time_acc_ms: 0,
+            unsaved_listen_seconds: 0,
+            pending_library_check: None,
+            library_check_in_progress: false,
         }
     }
 
@@ -54,7 +73,7 @@ impl PlaybackRuntime {
         if self.muted {
             0.0
         } else {
-            self.volume as f32 / 100.0
+            (self.volume as f32 / 100.0) * self.sleep_fade_factor.clamp(0.0, 1.0)
         }
     }
 }

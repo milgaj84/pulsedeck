@@ -81,7 +81,7 @@ impl HeAacDecoder {
         let layout = match channels {
             1 => Layout::Mono,
             2 => Layout::Stereo,
-            _ => return decode_error("aac: unsupported channel count"),
+            _ => return unsupported_error("aac: more than two channels are not supported"),
         };
         let frames = audio.frames();
         if audio.sample_rate == 0 || audio.samples.len() != frames * channels {
@@ -116,6 +116,36 @@ fn channel_count(params: &CodecParameters) -> Option<usize> {
     })
 }
 
+/// Read the 4-bit `channelConfiguration` field from an ISO 14496-3
+/// `AudioSpecificConfig` without panicking on short or malformed input.
+fn asc_channel_config(asc: &[u8]) -> Option<u8> {
+    let mut bit_pos = 0usize;
+    let read_bits = |pos: &mut usize, count: usize| -> Option<u32> {
+        if count == 0 || *pos + count > asc.len() * 8 {
+            return None;
+        }
+        let mut value = 0u32;
+        for _ in 0..count {
+            let byte = asc[*pos / 8];
+            let bit = (byte >> (7 - (*pos % 8))) & 1;
+            value = (value << 1) | u32::from(bit);
+            *pos += 1;
+        }
+        Some(value)
+    };
+
+    let aot = read_bits(&mut bit_pos, 5)?;
+    if aot == 31 {
+        let _ext = read_bits(&mut bit_pos, 6)?;
+    }
+    let freq_index = read_bits(&mut bit_pos, 4)?;
+    if freq_index == 15 {
+        let _explicit_rate = read_bits(&mut bit_pos, 24)?;
+    }
+    let chan_cfg = read_bits(&mut bit_pos, 4)?;
+    Some(chan_cfg as u8)
+}
+
 impl Decoder for HeAacDecoder {
     fn try_new(params: &CodecParameters, options: &DecoderOptions) -> Result<Self> {
         if params.codec != CODEC_TYPE_AAC {
@@ -136,7 +166,12 @@ impl Decoder for HeAacDecoder {
                 })
             }
         };
-        if matches!(&setup, Setup::Adts(config) if config.channels == 0 || config.channels > 2) {
+        if channel_count(params).is_some_and(|ch| ch == 0 || ch > 2) {
+            return unsupported_error("aac: more than two channels are not supported");
+        }
+        if matches!(&setup, Setup::Asc(bytes) if asc_channel_config(bytes).is_some_and(|cfg| cfg > 2))
+            || matches!(&setup, Setup::Adts(config) if config.channels == 0 || config.channels > 2)
+        {
             return unsupported_error("aac: more than two channels are not supported");
         }
 
@@ -417,6 +452,39 @@ mod tests {
 
             assert!(matches!(decoder.engine, Engine::Sbr { .. }));
         }
+    }
+
+    #[test]
+    fn multichannel_mp4_audio_specific_config_is_refused_up_front() {
+        // AAC-LC (AOT=2 = 00010), 48 kHz (index=3 = 0011), 5.1 (chanCfg=6 = 0110) -> 0x11, 0xB0
+        let asc_51 = vec![0x11, 0xB0];
+        assert_eq!(asc_channel_config(&asc_51), Some(6));
+        let mut params = CodecParameters::new();
+        params
+            .for_codec(CODEC_TYPE_AAC)
+            .with_extra_data(asc_51.into());
+        let err = HeAacDecoder::try_new(&params, &DecoderOptions::default());
+        assert!(
+            matches!(err, Err(symphonia::core::errors::Error::Unsupported(_))),
+            "5.1 ASC must fail fast as Unsupported"
+        );
+
+        // Explicit SBR (AOT=5), 24 kHz (index=6), 5.1 (chanCfg=6) -> 00101 0110 0110 000 = 0x2B, 0x30
+        let sbr_51 = vec![0x2B, 0x30, 0x88, 0x00];
+        assert_eq!(asc_channel_config(&sbr_51), Some(6));
+        let mut params = CodecParameters::new();
+        params
+            .for_codec(CODEC_TYPE_AAC)
+            .with_extra_data(sbr_51.into());
+        assert!(matches!(
+            HeAacDecoder::try_new(&params, &DecoderOptions::default()),
+            Err(symphonia::core::errors::Error::Unsupported(_))
+        ));
+
+        // Stereo (chanCfg=2) is parsed as 2 and accepted.
+        assert_eq!(asc_channel_config(&[0x11, 0x90]), Some(2));
+        // Short buffer never panics.
+        assert_eq!(asc_channel_config(&[0x11]), None);
     }
 
     #[test]

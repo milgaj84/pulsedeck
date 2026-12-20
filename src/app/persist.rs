@@ -141,10 +141,12 @@ impl App {
             eprintln!("[persist] config_dir is None — settings change will not be saved");
             return;
         };
-        if let Err(msg) =
-            crate::config_toml::io::save_config(config_dir, &self.config, &self.config_preserved)
+        match crate::config_toml::io::save_config(config_dir, &self.config, &self.config_preserved)
         {
-            self.set_error_notice(msg);
+            Ok(()) => {
+                self.config_watcher.mark_saved();
+            }
+            Err(msg) => self.set_error_notice(msg),
         }
     }
 

@@ -9,6 +9,19 @@ const FADE_OUT_DONE_THRESHOLD: f32 = 0.01;
 /// Distance from `target_volume` at which a fade-in snaps to the target.
 const FADE_IN_SNAP_THRESHOLD: f32 = 0.03;
 
+/// Maps a logical `[0.0, 1.0]` UI volume to a perceptual audio gain curve.
+///
+/// Human hearing perceives loudness logarithmically; passing linear `[0.0, 1.0]`
+/// directly to the audio sink makes 10% already loud and leaves almost no
+/// audible difference between 50% and 100%. A quadratic taper (`v^2`) gives fine
+/// control at low listening levels (10% -> -40 dB, 50% -> -12 dB, 100% -> 0 dB)
+/// while keeping exact `0.0` silence and `1.0` unity gain.
+#[inline]
+pub(super) fn perceptual_gain(linear: f32) -> f32 {
+    let v = clamp_volume(linear);
+    v * v
+}
+
 /// Clamps a volume value to `[0.0, 1.0]`, converting NaN to 0.0.
 ///
 /// Rust's `f32::clamp` propagates NaN rather than mapping it to a bound, so
@@ -73,6 +86,13 @@ impl VolumeRamp {
         self.active_fade = Some(FadeDirection::In);
     }
 
+    /// Begin a click-free fade-in starting from silence (`0.0`) toward
+    /// `target_volume` (used when resuming from pause).
+    pub(super) fn begin_fade_in_from_zero(&mut self) {
+        self.current_volume = 0.0;
+        self.active_fade = Some(FadeDirection::In);
+    }
+
     /// Begin a fade-out: ramp `current_volume` exponentially toward 0.0.
     /// Resets any in-progress fade.
     #[cfg(test)]
@@ -85,9 +105,15 @@ impl VolumeRamp {
     /// The value is sanitised: NaN and negative infinity map to 0.0, positive
     /// infinity maps to 1.0. Normal values are clamped to `[0.0, 1.0]`.
     pub(super) fn retarget(&mut self, target: f32) {
-        self.target_volume = clamp_volume(target);
-        // If a fade-in was in progress it now heads toward the updated target.
+        let clamped = clamp_volume(target);
+        self.target_volume = clamped;
+        // Smoothly glide steady-state volume changes so +/- adjustments never click.
         // A fade-out is unaffected — it still ramps to 0.0.
+        if self.active_fade.is_none()
+            && (self.target_volume - self.current_volume).abs() > FADE_IN_SNAP_THRESHOLD
+        {
+            self.active_fade = Some(FadeDirection::In);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -113,19 +139,19 @@ impl VolumeRamp {
                 } else {
                     self.current_volume += diff * FADE_STEP;
                 }
-                sink.set_volume(self.current_volume);
+                sink.set_volume(perceptual_gain(self.current_volume));
             }
             Some(FadeDirection::Out) => {
                 let step = self.current_volume * FADE_STEP;
                 self.current_volume = (self.current_volume - step).max(0.0);
-                sink.set_volume(self.current_volume);
+                sink.set_volume(perceptual_gain(self.current_volume));
                 if self.current_volume <= FADE_OUT_DONE_THRESHOLD {
                     self.active_fade = None;
                 }
             }
             None => {
                 // Steady state: honour any recent retarget call.
-                sink.set_volume(self.target_volume);
+                sink.set_volume(perceptual_gain(self.target_volume));
                 self.current_volume = self.target_volume;
             }
         }
@@ -319,5 +345,53 @@ mod property_tests {
                 "clamp_volume({v}) = {clamped} is outside [0.0, 1.0]"
             );
         }
+    }
+
+    #[test]
+    fn perceptual_gain_is_monotonic_bounded_and_gives_fine_low_volume_control() {
+        assert_eq!(perceptual_gain(0.0), 0.0);
+        assert_eq!(perceptual_gain(1.0), 1.0);
+        assert_eq!(perceptual_gain(f32::NAN), 0.0);
+        assert_eq!(perceptual_gain(-0.5), 0.0);
+        assert_eq!(perceptual_gain(2.0), 1.0);
+
+        let g10 = perceptual_gain(0.1);
+        let g50 = perceptual_gain(0.5);
+        let g80 = perceptual_gain(0.8);
+        assert!((g10 - 0.01).abs() < 1e-6);
+        assert!((g50 - 0.25).abs() < 1e-6);
+        assert!(g10 < g50 && g50 < g80 && g80 < 1.0);
+    }
+
+    #[test]
+    fn retarget_from_steady_state_initiates_smooth_glide() {
+        let mut ramp = VolumeRamp::new(0.2);
+        assert_eq!(ramp.active_fade, None);
+        ramp.retarget(0.8);
+        assert_eq!(ramp.active_fade, Some(FadeDirection::In));
+    }
+
+    #[test]
+    fn begin_fade_in_from_zero_resets_current_volume_for_click_free_resume() {
+        let mut ramp = VolumeRamp::new(0.75);
+        assert_eq!(ramp.current_volume(), 0.75);
+        ramp.begin_fade_in_from_zero();
+        assert_eq!(ramp.current_volume(), 0.0);
+        assert_eq!(ramp.active_fade, Some(FadeDirection::In));
+    }
+
+    #[test]
+    fn perceptual_gain_is_strictly_increasing_across_all_percent_steps() {
+        let mut prev = -1.0_f32;
+        for pct in 0..=100 {
+            let gain = perceptual_gain(pct as f32 / 100.0);
+            assert!(gain.is_finite());
+            assert!(
+                gain > prev,
+                "expected strict increase at {pct}%: {prev} -> {gain}"
+            );
+            prev = gain;
+        }
+        assert_eq!(perceptual_gain(f32::NEG_INFINITY), 0.0);
     }
 }

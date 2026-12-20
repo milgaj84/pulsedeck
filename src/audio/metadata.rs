@@ -1,3 +1,130 @@
+/// Decode raw ICY metadata bytes into a Rust `String`.
+///
+/// Strips trailing NUL padding, prefers valid UTF-8, and falls back to
+/// Windows-1252 / ISO-8859-1 so European and regional Shoutcast/Icecast
+/// streams with legacy encodings still display track titles instead of
+/// dropping the metadata block.
+pub(super) fn decode_icy_metadata(raw: &[u8]) -> String {
+    let trimmed = match raw.iter().position(|&b| b == 0) {
+        Some(pos) => &raw[..pos],
+        None => raw,
+    };
+    if let Ok(utf8) = std::str::from_utf8(trimmed) {
+        return utf8.to_string();
+    }
+    trimmed
+        .iter()
+        .map(|&b| decode_windows_1252_byte(b))
+        .collect()
+}
+
+/// Official Windows-1252 mapping for `0x80..=0x9F`; all other bytes map 1:1 to Unicode.
+fn decode_windows_1252_byte(b: u8) -> char {
+    const CP1252_80_9F: [char; 32] = [
+        '€', '\u{0081}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{008D}', 'Ž',
+        '\u{008F}', '\u{0090}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ',
+        '\u{009D}', 'ž', 'Ÿ',
+    ];
+    if (0x80..=0x9F).contains(&b) {
+        CP1252_80_9F[(b - 0x80) as usize]
+    } else {
+        b as char
+    }
+}
+
+/// Unescape common HTML entities emitted by some radio automation servers.
+fn unescape_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "nbsp" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded.filter(|c| !c.is_control() || *c == ' ') {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strip ANSI CSI escape sequences and C0/C1 control characters, then collapse
+/// repeated whitespace into single spaces and trim edges.
+fn collapse_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek() {
+                // Drop ANSI CSI sequences (`ESC [ ... final_byte`).
+                Some(&'[') => {
+                    chars.next();
+                    for seq_ch in chars.by_ref() {
+                        if ('@'..='~').contains(&seq_ch) {
+                            break;
+                        }
+                    }
+                }
+                // Drop ANSI OSC sequences (`ESC ] ... BEL` or `ESC ] ... ESC \`).
+                Some(&']') => {
+                    chars.next();
+                    while let Some(seq_ch) = chars.next() {
+                        if seq_ch == '\x07' {
+                            break;
+                        }
+                        if seq_ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if !ch.is_control() {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 /// Parse the `StreamTitle` field from an ICY metadata string.
 pub(super) fn parse_stream_title(meta: &str) -> Option<String> {
     let key = "StreamTitle='";
@@ -19,11 +146,12 @@ pub(super) fn parse_stream_title(meta: &str) -> Option<String> {
 /// Those would show up as songs, in the history and in desktop notifications,
 /// so they become an empty title, which means "no track".
 pub(super) fn clean_title(raw: &str) -> String {
-    let title = raw.trim();
-    let title = match iheart_title(title) {
-        Some(Some(cleaned)) => cleaned,
+    let unescaped = unescape_html_entities(raw.trim());
+    let title = collapse_whitespace(&unescaped);
+    let title = match iheart_title(&title) {
+        Some(Some(cleaned)) => collapse_whitespace(&cleaned),
         Some(None) => return String::new(),
-        None => title.to_string(),
+        None => title,
     };
     if is_placeholder(&title) {
         String::new()
@@ -242,5 +370,73 @@ mod tests {
         // When the embedded quote IS followed by ';', that terminates the value early.
         let meta2 = "StreamTitle='Rock n';Roll';";
         assert_eq!(parse_stream_title(meta2), Some("Rock n".to_string()));
+    }
+
+    #[test]
+    fn decode_icy_metadata_handles_utf8_nul_padding_and_windows_1252() {
+        let utf8 = b"StreamTitle='Caf\xC3\xA9 Del Mar';\0\0\0";
+        assert_eq!(decode_icy_metadata(utf8), "StreamTitle='Café Del Mar';");
+
+        // Windows-1252: 0xE9 = 'é', 0x92 = '’', 0xFC = 'ü'
+        let cp1252 = b"StreamTitle='Ren\xE9\x92s M\xFCller';\0\0";
+        let decoded = decode_icy_metadata(cp1252);
+        assert_eq!(
+            parse_stream_title(&decoded).as_deref(),
+            Some("René’s Müller")
+        );
+    }
+
+    #[test]
+    fn clean_title_unescapes_html_entities_and_collapses_whitespace() {
+        assert_eq!(
+            clean_title("  Simon &amp; Garfunkel  -   Don&#39;t   Stop &quot;Now&quot;  "),
+            "Simon & Garfunkel - Don't Stop \"Now\""
+        );
+        assert_eq!(clean_title("Rock &#x26; Roll"), "Rock & Roll");
+    }
+
+    #[test]
+    fn clean_title_strips_ansi_escapes_and_control_char_html_entities() {
+        assert_eq!(
+            clean_title("Artist - \x1b[31mRed Song\x1b[0m\x07"),
+            "Artist - Red Song"
+        );
+        assert_eq!(
+            clean_title("Safe &#x1b;Title&#0; &#7;Here"),
+            "Safe &#x1b;Title&#0; &#7;Here"
+        );
+        assert!(!clean_title("Track &#x1b;[2J Name").contains('\x1b'));
+        assert!(!clean_title("Track &#0; Name").contains('\0'));
+    }
+
+    #[test]
+    fn clean_title_strips_osc_terminal_title_injection_sequences() {
+        assert_eq!(
+            clean_title("Band - \x1b]0;PWNED TITLE\x07Real Song"),
+            "Band - Real Song"
+        );
+        assert_eq!(
+            clean_title("Band - \x1b]2;Fake\x1b\\Clean Track"),
+            "Band - Clean Track"
+        );
+    }
+
+    #[test]
+    fn parse_stream_title_handles_apostrophes_and_unclosed_metadata() {
+        assert_eq!(
+            parse_stream_title("StreamTitle='Guns N' Roses - Sweet Child O' Mine';").as_deref(),
+            Some("Guns N' Roses - Sweet Child O' Mine")
+        );
+        assert_eq!(parse_stream_title("StreamTitle='Unclosed Title"), None);
+    }
+
+    #[test]
+    fn decode_icy_metadata_combined_cp1252_and_html_entities() {
+        let raw = b"StreamTitle='Caf\xE9 &amp; Croissant &#39;99';\0\0";
+        let decoded = decode_icy_metadata(raw);
+        assert_eq!(
+            parse_stream_title(&decoded).as_deref(),
+            Some("Café & Croissant '99")
+        );
     }
 }

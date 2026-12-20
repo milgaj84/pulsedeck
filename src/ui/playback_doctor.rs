@@ -64,6 +64,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &UiModel<'_>) {
                 .map_or("N/A", |result| result.label()),
         ),
         row("Loudness", &app.loudness_label),
+        row("Equalizer", &doctor_equalizer_label(app)),
         row(
             "Song info",
             if app.diagnostics.metadata_enabled {
@@ -83,18 +84,22 @@ pub fn render(frame: &mut Frame, area: Rect, app: &UiModel<'_>) {
                 app.diagnostics.buffer_percent, app.diagnostics.buffer_seconds
             ),
         ),
-        row(
-            "Reconnects",
-            &format!(
-                "{} / {}",
-                app.diagnostics.reconnect_attempts, app.diagnostics.reconnect_limit
-            ),
-        ),
+        row("Reconnects", &doctor_reconnect_label(app)),
         row(
             "Last event",
             app.diagnostics.last_event.as_deref().unwrap_or("N/A"),
         ),
         row("Last error", last_error),
+        row(
+            "Most played",
+            &app.library
+                .stations
+                .iter()
+                .filter(|s| s.play_count > 0)
+                .max_by_key(|s| (s.play_count, s.listen_seconds))
+                .map(|s| format!("{} ({} plays)", s.name, s.play_count))
+                .unwrap_or_else(|| "None yet".to_string()),
+        ),
         row(
             "Last recovery",
             app.diagnostics.last_recovery.as_deref().unwrap_or("N/A"),
@@ -117,6 +122,55 @@ pub fn render(frame: &mut Frame, area: Rect, app: &UiModel<'_>) {
             .wrap(Wrap { trim: true }),
         inner,
     );
+}
+
+fn doctor_reconnect_label(app: &UiModel<'_>) -> String {
+    let mut text = format!(
+        "{} / {}",
+        app.diagnostics.reconnect_attempts, app.diagnostics.reconnect_limit
+    );
+    if let Some(countdown) = &app.reconnect_countdown {
+        text.push_str(&format!(" · {countdown}"));
+    }
+    if app.diagnostics.auto_recoveries > 0 {
+        text.push_str(&format!(
+            " · auto-recovered: {}",
+            app.diagnostics.auto_recoveries
+        ));
+    }
+    text
+}
+
+fn doctor_equalizer_label(app: &UiModel<'_>) -> String {
+    let max_boost = app
+        .equalizer
+        .bands
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    let preamp = if app.equalizer.auto_preamp {
+        if app.equalizer.enabled && max_boost > 0 {
+            format!("on (-{max_boost} dB)")
+        } else {
+            "on (0 dB)".to_string()
+        }
+    } else {
+        "off".to_string()
+    };
+    if app.equalizer.enabled {
+        format!(
+            "On · {} ({}, preamp {preamp})",
+            app.equalizer.preset_label,
+            app.equalizer.mode.label(),
+        )
+    } else {
+        format!(
+            "Off (mode: {}, preamp {preamp})",
+            app.equalizer.mode.label(),
+        )
+    }
 }
 
 fn doctor_area_is_compact(area: Rect) -> bool {

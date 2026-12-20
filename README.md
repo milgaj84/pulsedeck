@@ -62,8 +62,9 @@ That's the loop. **Search → Preview → Save → Listen.** Everything else is 
 - HLS (`.m3u8`) radio streams in MPEG-TS, packed audio or fragmented MP4 (CMAF), AAC, MP3, Opus, AC-3 and E-AC-3, with track titles and AES-128 or SAMPLE-AES encryption (DRM-protected and video streams are not supported)
 - Opus, Vorbis, FLAC, AAC (including HE-AAC at full quality), MP3, AC-3 and E-AC-3 stations
 - Loudness normalisation: stations that are mastered 10 LU louder or quieter than the rest are brought to one level, gently and with a limiter against clipping (on by default; switch it off in settings)
+- Smart 5-band graphic equalizer (`E`): live click-free 60 Hz–12 kHz biquad EQ with `Global`, `Per-Station`, and genre-aware `Smart Auto` modes, Auto-Preamp clipping protection, 10 built-in presets, and custom saved presets
 - Live audio output device switching
-- Media keys and desktop player widgets on Linux and the BSDs (MPRIS): play/pause, next/previous station, stop and volume from your keyboard, GNOME/KDE panel or `playerctl`, with the station and song shown
+- Media keys and desktop player widgets on Linux and the BSDs (MPRIS): play/pause, next/previous station, stop and volume from your keyboard, GNOME/KDE panel or `playerctl`, with station artwork, artist, and song shown
 - Sleep timer (fade out and stop)
 - Desktop notifications for track changes
 
@@ -73,6 +74,7 @@ That's the loop. **Search → Preview → Save → Listen.** Everything else is 
 - Stations persist between sessions
 - Favorites float to the top (★)
 - Genre tabs, fuzzy filter, sort modes
+- Add custom streams (`n`) and edit saved stations (`Ctrl+e`) right in the TUI with tags, clipboard paste, cursor editing, and live `Ctrl+t` URL testing
 - Station presets (like TV channel buttons)
 - Import/export as M3U or JSON
 
@@ -168,6 +170,8 @@ PulseDeck is keyboard-driven. Press `h` anytime for the full reference.
 | `Ctrl+l` | Filter library |
 | `Ctrl+1`–`5` | Assign preset slot |
 | `Alt+1`–`5` | Play from preset |
+| `E` | 5-band equalizer |
+| `n` / `Ctrl+e` | Add / edit station |
 | `t` | Sleep timer |
 | `F6` | Mini mode |
 | `i` | Station details |
@@ -177,7 +181,7 @@ PulseDeck is keyboard-driven. Press `h` anytime for the full reference.
 
 ## Media keys and desktop controls
 
-On Linux and the BSDs PulseDeck registers with the desktop as a media player (MPRIS, as `org.mpris.MediaPlayer2.pulsedeck`), so the keyboard's play/pause, next and previous keys, the GNOME and KDE media widgets, lock-screen controls and command-line tools work with it. Next and previous move to the next or previous station in the list on screen. For example:
+On Linux and the BSDs PulseDeck registers with the desktop as a media player (MPRIS, as `org.mpris.MediaPlayer2.pulsedeck`), so the keyboard's play/pause, next and previous keys, the GNOME and KDE media widgets, lock-screen controls and command-line tools work with it. Next and previous move to the next or previous station in the list on screen, and tracks formatted as `"Artist - Song"` are split into artist, title, and station album for desktop widgets. For example:
 
 ```bash
 playerctl -p pulsedeck play-pause
@@ -185,7 +189,7 @@ playerctl -p pulsedeck next
 playerctl -p pulsedeck metadata
 ```
 
-It needs a D-Bus session bus (every desktop session has one); without one, or with `media_controls = false`, PulseDeck simply runs without it. macOS and Windows media keys are not supported yet. To build without it: `cargo install --locked pulsedeck --no-default-features`.
+It needs a D-Bus session bus (every desktop session has one); without one, or with `media_controls = false` (which hot-reloads without restarting), PulseDeck simply runs without it. macOS and Windows media keys are not supported yet. To build without it: `cargo install --locked pulsedeck --no-default-features`.
 
 ---
 
@@ -199,11 +203,19 @@ output_device = "Built-in Speakers"
 default_volume = 80
 loudness_normalization = true   # even out the volume of different stations
 loudness_target_lufs = -16      # -30 to -10; settings offer -14, -16, -18, -23
+eq_enabled = false              # 5-band graphic equalizer (press E in TUI)
+eq_mode = "global"              # global | per_station | smart_auto
+eq_auto_preamp = true           # automatic headroom attenuation when boosting bands
+eq_preset = "flat"              # built-in or custom preset name
+eq_bands = [0, 0, 0, 0, 0]      # dB (-12 to +12) for 60Hz, 250Hz, 1kHz, 4kHz, 12kHz
+
+# [audio.eq_presets]
+# "My Radio" = [2, 1, 0, 1, 2]
 
 [ui]
 theme = "Retrowave"        # Retrowave | Catppuccin Mocha | Macchiato | Frappé | Latte | Terminal
 notifications_enabled = true
-media_controls = true      # media keys and desktop player widgets (Linux and BSD; needs a restart)
+media_controls = true      # media keys and desktop player widgets (Linux and BSD)
 
 [playback]
 autoplay_last = true       # pick up where you left off
@@ -242,7 +254,7 @@ pulsedeck config init                # generate default pulsedeck.toml
 pulsedeck config show                # print the effective configuration
 pulsedeck keybindings validate       # check your keybindings file
 pulsedeck keybindings list           # list every effective keybinding
-pulsedeck doctor                     # diagnostics: paths, config, audio, library
+pulsedeck doctor                     # diagnostics: paths, config, audio, loudness, equalizer, media controls, library
 pulsedeck doctor --network           # also check the Radio Browser servers
 ```
 
@@ -284,7 +296,7 @@ If something goes wrong, press `d` for the Playback Doctor — it shows diagnost
 <summary>Code quality</summary>
 
 - Zero clippy warnings (`cargo clippy -- -D warnings`)
-- 1441 tests: unit, integration, state-transition, and property-based (proptest)
+- 2000+ tests: unit, integration, state-transition, and property-based (proptest)
 - Strict architecture: business logic has zero UI dependencies
 - Trait-abstracted I/O (audio, network, notifications) for testability
 - CI: fmt, clippy, test, release build, dependency audit

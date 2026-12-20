@@ -58,6 +58,10 @@ impl App {
     }
 
     pub(super) fn search_input(&mut self, c: char) {
+        const SEARCH_MAX_QUERY_CHARS: usize = 128;
+        if self.search.query.chars().count() >= SEARCH_MAX_QUERY_CHARS {
+            return;
+        }
         self.search.history_cycling = None;
         self.search.query.push(c);
         self.refresh_search_state();
@@ -65,6 +69,12 @@ impl App {
 
     pub(super) fn search_backspace(&mut self) {
         self.search.query.pop();
+        self.refresh_search_state();
+    }
+
+    pub(super) fn search_clear(&mut self) {
+        self.search.query.clear();
+        self.search.history_cycling = None;
         self.refresh_search_state();
     }
 
@@ -104,6 +114,7 @@ impl App {
         self.search.history_cycling = Some(index);
         if let Some(entry) = self.search_history.get(index) {
             self.search.query = entry.to_string();
+            self.refresh_search_state();
         }
     }
 
@@ -121,6 +132,7 @@ impl App {
         self.search.history_cycling = Some(index);
         if let Some(entry) = self.search_history.get(index) {
             self.search.query = entry.to_string();
+            self.refresh_search_state();
         }
     }
 
@@ -188,6 +200,7 @@ impl App {
 
             if self.send_audio_command(AudioCommand::Play(station.url)) {
                 self.sync_volume();
+                self.sync_equalizer();
                 true
             } else {
                 false
@@ -229,6 +242,7 @@ impl App {
             self.playback.elapsed_timer.start();
             if self.send_audio_command(AudioCommand::Play(station.url)) {
                 self.sync_volume();
+                self.sync_equalizer();
                 self.set_info_notice("Auditioning stream (not saved to library)");
             }
         }
@@ -1058,5 +1072,15 @@ mod property_tests {
                 initial_ups, d, n, expected_index, expected_query, app.search.query
             );
         }
+    }
+
+    #[test]
+    fn search_input_respects_max_char_limit_including_unicode() {
+        let mut app = App::new(Library::in_memory(vec![]));
+        app.update(Action::EnterSearch);
+        for _ in 0..140 {
+            app.update(Action::SearchInput('č'));
+        }
+        assert_eq!(app.search.query.chars().count(), 128);
     }
 }

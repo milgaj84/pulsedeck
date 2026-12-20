@@ -203,6 +203,9 @@ fn parse_input_mode(raw: Option<&str>, index: usize) -> Result<InputMode, String
         Some("Search") => Ok(InputMode::Search),
         Some("CommandPalette") => Ok(InputMode::CommandPalette),
         Some("SleepTimer") => Ok(InputMode::SleepTimer),
+        Some("Equalizer") => Ok(InputMode::Equalizer),
+        Some("EqualizerSave") => Ok(InputMode::EqualizerSave),
+        Some("StationEditor") => Ok(InputMode::StationEditor),
         Some("LibraryFilter") => Ok(InputMode::LibraryFilter),
         Some(other) => Err(format!(
             "keybindings.json entry {index}: invalid mode '{other}'"
@@ -238,6 +241,8 @@ fn parse_parameterized_action(name: &str, value: &str) -> Option<Action> {
         "search_input" => value.chars().next().map(Action::SearchInput),
         "command_palette_input" => value.chars().next().map(Action::CommandPaletteInput),
         "library_filter_input" => value.chars().next().map(Action::LibraryFilterInput),
+        "eq_save_input" => value.chars().next().map(Action::EqSaveInput),
+        "station_editor_input" => value.chars().next().map(Action::StationEditorInput),
         "number_jump_digit" => value.chars().next().map(Action::NumberJumpDigit),
         _ => None,
     }
@@ -256,6 +261,7 @@ fn parse_simple_action(input: &str) -> Option<Action> {
         "toggle_mute" => Some(Action::ToggleMute),
         "enter_search" => Some(Action::EnterSearch),
         "exit_search" => Some(Action::ExitSearch),
+        "clear_input" => Some(Action::ClearInput),
         "search_backspace" => Some(Action::SearchBackspace),
         "search_confirm" => Some(Action::SearchConfirm),
         "search_audition" => Some(Action::SearchAudition),
@@ -295,7 +301,42 @@ fn parse_simple_action(input: &str) -> Option<Action> {
         "sleep_timer_increase" => Some(Action::SleepTimerIncrease),
         "sleep_timer_decrease" => Some(Action::SleepTimerDecrease),
         "sleep_timer_clear" => Some(Action::SleepTimerClear),
+        "toggle_equalizer" => Some(Action::ToggleEqualizer),
+        "eq_toggle_enabled" => Some(Action::EqToggleEnabled),
+        "eq_prev_band" => Some(Action::EqPrevBand),
+        "eq_next_band" => Some(Action::EqNextBand),
+        "eq_band_up" => Some(Action::EqBandUp),
+        "eq_band_down" => Some(Action::EqBandDown),
+        "eq_cycle_preset" => Some(Action::EqCyclePreset),
+        "eq_cycle_preset_prev" => Some(Action::EqCyclePresetPrev),
+        "eq_cycle_mode" => Some(Action::EqCycleMode),
+        "eq_toggle_auto_preamp" => Some(Action::EqToggleAutoPreamp),
+        "eq_reset_flat" => Some(Action::EqResetFlat),
+        "eq_clear_station_profile" => Some(Action::EqClearStationProfile),
+        "eq_start_save_preset" => Some(Action::EqStartSavePreset),
+        "eq_save_backspace" => Some(Action::EqSaveBackspace),
+        "eq_save_confirm" => Some(Action::EqSaveConfirm),
+        "eq_save_cancel" => Some(Action::EqSaveCancel),
+        "eq_delete_preset" => Some(Action::EqDeletePreset),
+        "open_add_station" => Some(Action::OpenAddStation),
+        "open_edit_station" => Some(Action::OpenEditStation),
+        "station_editor_close" => Some(Action::StationEditorClose),
+        "station_editor_submit" => Some(Action::StationEditorSubmit),
+        "station_editor_next_field" => Some(Action::StationEditorNextField),
+        "station_editor_prev_field" => Some(Action::StationEditorPrevField),
+        "station_editor_backspace" => Some(Action::StationEditorBackspace),
+        "station_editor_cursor_left" => Some(Action::StationEditorCursorLeft),
+        "station_editor_cursor_right" => Some(Action::StationEditorCursorRight),
+        "station_editor_cursor_home" => Some(Action::StationEditorCursorHome),
+        "station_editor_cursor_end" => Some(Action::StationEditorCursorEnd),
+        "station_editor_clear_field" => Some(Action::StationEditorClearField),
+        "station_editor_delete_word" => Some(Action::StationEditorDeleteWord),
+        "station_editor_test_url" => Some(Action::StationEditorTestUrl),
         "export_library" => Some(Action::ExportLibrary),
+        "bookmark_current_track" => Some(Action::BookmarkCurrentTrack),
+        "copy_current_track" => Some(Action::CopyCurrentTrack),
+        "copy_station_url" => Some(Action::CopyStationUrl),
+        "check_library_health" => Some(Action::CheckLibraryHealth),
         "undo_setting" => Some(Action::UndoSetting),
         "tick" => Some(Action::Tick),
         "discover" => Some(Action::Discover),
@@ -352,6 +393,9 @@ pub fn format_mode_name(mode: &InputMode) -> &'static str {
         InputMode::Search => "Search",
         InputMode::CommandPalette => "CommandPalette",
         InputMode::SleepTimer => "SleepTimer",
+        InputMode::Equalizer => "Equalizer",
+        InputMode::EqualizerSave => "EqualizerSave",
+        InputMode::StationEditor => "StationEditor",
         InputMode::LibraryFilter => "LibraryFilter",
     }
 }
@@ -515,6 +559,58 @@ mod tests {
 
         assert_eq!(registry.customs[0].mode, InputMode::Search);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn test_parse_action_name_v151_equalizer_and_editor() {
+        assert_eq!(
+            parse_action_name("eq_cycle_mode"),
+            Some(Action::EqCycleMode)
+        );
+        assert_eq!(
+            parse_action_name("eq_toggle_auto_preamp"),
+            Some(Action::EqToggleAutoPreamp)
+        );
+        assert_eq!(
+            parse_action_name("eq_cycle_preset_prev"),
+            Some(Action::EqCyclePresetPrev)
+        );
+        assert_eq!(
+            parse_action_name("eq_clear_station_profile"),
+            Some(Action::EqClearStationProfile)
+        );
+        assert_eq!(
+            parse_action_name("eq_start_save_preset"),
+            Some(Action::EqStartSavePreset)
+        );
+        assert_eq!(
+            parse_action_name("eq_delete_preset"),
+            Some(Action::EqDeletePreset)
+        );
+        assert_eq!(
+            parse_action_name("eq_save_input(a)"),
+            Some(Action::EqSaveInput('a'))
+        );
+        assert_eq!(
+            parse_action_name("station_editor_test_url"),
+            Some(Action::StationEditorTestUrl)
+        );
+        assert_eq!(
+            parse_action_name("station_editor_clear_field"),
+            Some(Action::StationEditorClearField)
+        );
+        assert_eq!(
+            parse_action_name("station_editor_delete_word"),
+            Some(Action::StationEditorDeleteWord)
+        );
+        assert_eq!(
+            parse_action_name("station_editor_cursor_left"),
+            Some(Action::StationEditorCursorLeft)
+        );
+        assert_eq!(
+            parse_action_name("station_editor_cursor_end"),
+            Some(Action::StationEditorCursorEnd)
+        );
     }
 
     #[test]
@@ -1077,6 +1173,7 @@ mod property_tests {
             Action::ToggleMute => "toggle_mute",
             Action::EnterSearch => "enter_search",
             Action::ExitSearch => "exit_search",
+            Action::ClearInput => "clear_input",
             Action::SearchBackspace => "search_backspace",
             Action::SearchConfirm => "search_confirm",
             Action::SearchAudition => "search_audition",
@@ -1116,6 +1213,10 @@ mod property_tests {
             Action::SleepTimerDecrease => "sleep_timer_decrease",
             Action::SleepTimerClear => "sleep_timer_clear",
             Action::ExportLibrary => "export_library",
+            Action::BookmarkCurrentTrack => "bookmark_current_track",
+            Action::CopyCurrentTrack => "copy_current_track",
+            Action::CopyStationUrl => "copy_station_url",
+            Action::CheckLibraryHealth => "check_library_health",
             Action::Tick => "tick",
             Action::Discover => "discover",
             _ => unreachable!("only simple actions used in generator"),
@@ -1128,6 +1229,9 @@ mod property_tests {
             InputMode::Search => "Search",
             InputMode::CommandPalette => "CommandPalette",
             InputMode::SleepTimer => "SleepTimer",
+            InputMode::Equalizer => "Equalizer",
+            InputMode::EqualizerSave => "EqualizerSave",
+            InputMode::StationEditor => "StationEditor",
             InputMode::LibraryFilter => "LibraryFilter",
         }
     }
@@ -1211,6 +1315,7 @@ mod property_tests {
             Just(Action::ToggleMute),
             Just(Action::EnterSearch),
             Just(Action::ExitSearch),
+            Just(Action::ClearInput),
             Just(Action::SearchBackspace),
             Just(Action::SearchConfirm),
             Just(Action::SearchAudition),
@@ -1255,6 +1360,10 @@ mod property_tests {
             Just(Action::SleepTimerDecrease),
             Just(Action::SleepTimerClear),
             Just(Action::ExportLibrary),
+            Just(Action::BookmarkCurrentTrack),
+            Just(Action::CopyCurrentTrack),
+            Just(Action::CopyStationUrl),
+            Just(Action::CheckLibraryHealth),
             Just(Action::Tick),
             Just(Action::Discover),
         ]

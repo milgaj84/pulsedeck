@@ -1,4 +1,4 @@
-use crate::app::{SLEEP_MAX_MINUTES, SLEEP_PRESETS, SLEEP_STEP_MINUTES};
+use crate::app::{SLEEP_FADE_OUT_WINDOW, SLEEP_MAX_MINUTES, SLEEP_PRESETS, SLEEP_STEP_MINUTES};
 use crate::ui::model::UiModel;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
@@ -78,6 +78,10 @@ fn sleep_lines(app: &UiModel<'_>) -> Vec<Line<'static>> {
                 secs % 60
             )
         }
+        Some(remaining) if remaining < SLEEP_FADE_OUT_WINDOW => {
+            let secs = remaining.as_secs();
+            format!("Fading out  (stops in {:02}:{:02})", secs / 60, secs % 60)
+        }
         Some(remaining) => {
             let secs = remaining.as_secs();
             format!(
@@ -151,5 +155,23 @@ mod tests {
     #[test]
     fn sleep_overlay_accepts_minimum_area() {
         assert!(!sleep_area_is_compact(Rect::new(0, 0, 56, 14)));
+    }
+
+    #[test]
+    fn sleep_lines_shows_fading_out_within_fade_window() {
+        let mut app = crate::app::App::new(crate::favorites::Library::in_memory(vec![]));
+        app.playback.view.state = crate::app::PlaybackState::Playing;
+        let now = std::time::Instant::now();
+        app.playback.sleep_timer.set_minutes(1, now);
+        app.playback
+            .sleep_timer
+            .set_deadline_for_test(now + std::time::Duration::from_secs(15));
+        let model = crate::ui::model::UiModel::from(&app);
+        let text: String = sleep_lines(&model)
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Fading out"), "got: {text}");
     }
 }

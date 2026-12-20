@@ -22,13 +22,21 @@ pub const CONFIG_TEMPLATE: &str = r#"# PulseDeck Configuration File
 # output_device = "Built-in Speakers"  # Uncomment to set a specific device
 default_volume = 80  # 0–100
 loudness_normalization = true  # even out the volume of different stations
+pause_on_device_disconnect = true  # pause instead of falling back to speakers when headphones unplug
 loudness_target_lufs = -16     # -30 to -10; the settings screen offers -14, -16, -18, -23
+eq_enabled = false             # 5-band graphic equalizer (press E in TUI)
+eq_mode = "global"             # global | per_station | smart_auto
+eq_auto_preamp = true          # automatically attenuate headroom when bands are boosted
+eq_preset = "flat"             # flat | warm | vocal | bass_boost | late_night | rock | jazz | electronic | acoustic | talk | custom
+eq_bands = [0, 0, 0, 0, 0]     # dB (-12 to +12) for 60Hz, 250Hz, 1kHz, 4kHz, 12kHz
+# [audio.eq_presets]
+# Studio = [2, 1, 0, 1, 2]
 
 [ui]
 theme = "Retrowave"  # Retrowave | Catppuccin Mocha | Catppuccin Macchiato | Catppuccin Frappé | Catppuccin Latte | Terminal
 notifications_enabled = true
 stream_metadata_enabled = true
-media_controls = true  # media keys and desktop player widgets (Linux and BSD; needs a restart)
+media_controls = true  # media keys and desktop player widgets (Linux and BSD)
 
 [playback]
 autoplay_last = false
@@ -53,6 +61,8 @@ fn print_help() {
     println!("  pulsedeck keybindings validate [path]    Validate keybindings file for errors");
     println!("  pulsedeck keybindings list               List all effective keybindings");
     println!("  pulsedeck doctor [--network]             Print diagnostics (paths, config, audio, library)");
+    println!("  pulsedeck check [--json|--dead-only]     Scan saved library stations for dead or slow links");
+    println!("  pulsedeck status [--json|--format <tpl>] Show live playback status (Waybar/Polybar/tmux)");
     println!("  pulsedeck -h, --help       Show this help message");
     println!("  pulsedeck -V, --version    Show version information");
 }
@@ -143,7 +153,20 @@ fn handle_keybindings_validate(path: Option<&str>) -> anyhow::Result<CliOutcome>
 
 fn load_effective_registry() -> KeybindingRegistry {
     let mut registry = KeybindingRegistry::defaults();
-    if let Some(path) = crate::config::config_path("keybindings.json") {
+    let config_dir = crate::config::config_dir();
+    let custom_path = config_dir.as_ref().and_then(|dir| {
+        let loaded = crate::config_toml::io::load_config(dir);
+        loaded.config.keybindings.path.map(|raw| {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                dir.join(p)
+            }
+        })
+    });
+    let kb_path = custom_path.or_else(|| crate::config::config_path("keybindings.json"));
+    if let Some(path) = kb_path {
         if let Ok(bytes) = fs::read(&path) {
             let mut warnings = Vec::new();
             let custom = KeybindingRegistry::from_json(&bytes, &mut warnings);
@@ -273,7 +296,7 @@ pub fn run<I: Iterator<Item = String>>(mut args: I) -> anyhow::Result<CliOutcome
                     .context("Failed to serialize library to JSON")?,
             };
             ensure_export_parent(&path)?;
-            fs::write(&path, content)
+            crate::persistence::atomic_write(Path::new(&path), content.as_bytes())
                 .with_context(|| format!("Failed to write export file to {}", path))?;
             println!("Exported {} stations to {}", library.stations.len(), path);
             Ok(CliOutcome::Handled)
@@ -340,6 +363,8 @@ pub fn run<I: Iterator<Item = String>>(mut args: I) -> anyhow::Result<CliOutcome
             )),
         },
         Some("doctor") => doctor::handle_doctor(args),
+        Some("check") => handle_check(args),
+        Some("status") => handle_status(args),
         Some("--version" | "-V") => {
             println!("pulsedeck {}", env!("CARGO_PKG_VERSION"));
             Ok(CliOutcome::Handled)
@@ -354,6 +379,81 @@ pub fn run<I: Iterator<Item = String>>(mut args: I) -> anyhow::Result<CliOutcome
     }
 }
 
+fn handle_check(args: impl Iterator<Item = String>) -> anyhow::Result<CliOutcome> {
+    let mut json_output = false;
+    let mut dead_only = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_output = true,
+            "--dead-only" => dead_only = true,
+            other => {
+                return Err(anyhow!(
+                    "Unknown check option: {other}. Usage: pulsedeck check [--json|--dead-only]"
+                ));
+            }
+        }
+    }
+    let library = Library::load_existing();
+    print_load_warnings(&library);
+    let summary = crate::radio::library_check::check_library_stations(&library.stations, 6);
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!("{}", summary.short_notice());
+        for res in &summary.results {
+            match &res.status {
+                crate::radio::library_check::StationCheckStatus::Healthy { latency_ms } => {
+                    if !dead_only {
+                        println!("  [OK]   {:4}ms  {}", latency_ms, res.name);
+                    }
+                }
+                crate::radio::library_check::StationCheckStatus::Slow { latency_ms } => {
+                    println!("  [SLOW] {:4}ms  {}", latency_ms, res.name);
+                }
+                crate::radio::library_check::StationCheckStatus::Dead { reason } => {
+                    println!("  [DEAD] {} ({}) - {}", res.name, reason, res.url);
+                }
+            }
+        }
+    }
+    Ok(CliOutcome::Handled)
+}
+
+fn handle_status(mut args: impl Iterator<Item = String>) -> anyhow::Result<CliOutcome> {
+    let mut json_output = false;
+    let mut format_template: Option<String> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => json_output = true,
+            "--format" => {
+                let tpl = args.next().ok_or_else(|| {
+                    anyhow!("Missing template after --format. Usage: pulsedeck status [--json|--format <tpl>]")
+                })?;
+                format_template = Some(tpl);
+            }
+            other => {
+                return Err(anyhow!(
+                    "Unknown status option: {other}. Usage: pulsedeck status [--json|--format <tpl>]"
+                ));
+            }
+        }
+    }
+    let status =
+        crate::status_file::read_live_status_file(&crate::status_file::default_status_path())
+            .unwrap_or_default();
+    if json_output {
+        println!("{}", serde_json::to_string(&status)?);
+    } else if let Some(tpl) = format_template {
+        println!(
+            "{}",
+            crate::status_file::format_status_template(&status, &tpl)
+        );
+    } else {
+        println!("{}", crate::status_file::format_default_status(&status));
+    }
+    Ok(CliOutcome::Handled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +464,28 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("{prefix}_{nanos}"))
+    }
+
+    #[test]
+    fn test_cli_status_json_and_format() {
+        let res = run(vec![
+            "pulsedeck".to_string(),
+            "status".to_string(),
+            "--json".to_string(),
+        ]
+        .into_iter())
+        .unwrap();
+        assert!(matches!(res, CliOutcome::Handled));
+
+        let res2 = run(vec![
+            "pulsedeck".to_string(),
+            "status".to_string(),
+            "--format".to_string(),
+            "%status% %station%".to_string(),
+        ]
+        .into_iter())
+        .unwrap();
+        assert!(matches!(res2, CliOutcome::Handled));
     }
 
     #[test]
@@ -871,5 +993,21 @@ save_history = false
     fn test_help_mentions_doctor() {
         // print_help writes to stdout; the usage line is also the contract for the README.
         assert!(include_str!("cli.rs").contains("pulsedeck doctor [--network]"));
+    }
+
+    #[test]
+    fn test_check_rejects_unknown_option() {
+        let err = run(vec!["pulsedeck", "check", "--bogus"]
+            .into_iter()
+            .map(String::from))
+        .unwrap_err();
+        assert!(err.to_string().contains("Unknown check option"));
+    }
+
+    #[test]
+    fn test_help_mentions_check_dead_only_and_status() {
+        let src = include_str!("cli.rs");
+        assert!(src.contains("--dead-only"));
+        assert!(src.contains("pulsedeck status"));
     }
 }

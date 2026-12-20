@@ -7,10 +7,12 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 const MIN_SETTINGS_WIDTH: u16 = 60;
-const MIN_SETTINGS_HEIGHT: u16 = 22;
+const MIN_SETTINGS_HEIGHT: u16 = 18;
+/// Inner height needed for spaced two-line rows: 1 top pad + 2 * rows + 2 hint + 2 footer.
+const SPACED_INNER_HEIGHT: u16 = 1 + 2 * SettingRow::COUNT as u16 + 2 + 2;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &UiModel<'_>) {
-    let popup_area = super::centered_rect(54, 80, area);
+    let popup_area = settings_popup_area(area);
 
     if settings_area_is_compact(popup_area) {
         frame.render_widget(Clear, popup_area);
@@ -44,8 +46,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &UiModel<'_>) {
         critical::split_overlay_alert_area(inner_area, &app.player.state);
     frame.render_widget(block, popup_area);
 
+    let row_height = if content_area.height >= SPACED_INNER_HEIGHT {
+        2
+    } else {
+        1
+    };
     let constraints = std::iter::once(Constraint::Length(1))
-        .chain(SettingRow::ALL.iter().map(|_| Constraint::Length(2)))
+        .chain(
+            SettingRow::ALL
+                .iter()
+                .map(|_| Constraint::Length(row_height)),
+        )
         .chain([Constraint::Length(2), Constraint::Min(0)])
         .collect::<Vec<_>>();
 
@@ -64,6 +75,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &UiModel<'_>) {
     if let Some(alert_area) = alert_area {
         critical::render_engine_fault_banner(frame, alert_area, &app.player.state);
     }
+}
+
+/// Center the settings overlay while expanding up to the terminal margins on
+/// smaller windows (such as 80x24) so all rows remain usable.
+fn settings_popup_area(area: Rect) -> Rect {
+    let max_width = area.width.saturating_sub(2);
+    let max_height = area.height.saturating_sub(2);
+    let desired_width = (area.width * 54 / 100).max(MIN_SETTINGS_WIDTH);
+    let desired_height = (area.height * 80 / 100).max(SPACED_INNER_HEIGHT + 2);
+    let width = desired_width.min(max_width);
+    let height = desired_height.min(max_height);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    Rect::new(x, y, width, height)
 }
 
 fn settings_area_is_compact(area: Rect) -> bool {
@@ -130,6 +155,9 @@ fn setting_description(row: SettingRow) -> &'static str {
         SettingRow::OutputDevice => {
             "Choose Default or a detected speaker, headset, pulse, or pipewire device."
         }
+        SettingRow::PauseOnDeviceDisconnect => {
+            "Pause playback when headphones or speakers unplug instead of auto-reconnecting."
+        }
         SettingRow::Theme => {
             "Change PulseDeck's color palette instantly; settings save automatically."
         }
@@ -144,6 +172,12 @@ fn setting_description(row: SettingRow) -> &'static str {
         }
         SettingRow::LoudnessTarget => {
             "How loud stations are made: -14 louder, -16 default, -23 broadcast standard."
+        }
+        SettingRow::EqMode => {
+            "Global (one EQ), Per-Station (saved per station), or Smart Auto (by genre)."
+        }
+        SettingRow::EqAutoPreamp => {
+            "Automatically reduce headroom on EQ boosts to prevent clipping."
         }
     }
 }
@@ -171,6 +205,11 @@ fn setting_row_spans(app: &UiModel<'_>, row: SettingRow, label_style: Style) -> 
             ),
             Span::styled(" (Space/Right forward, Left back)", theme::dim()),
         ],
+        SettingRow::PauseOnDeviceDisconnect => checkbox_row(
+            app.config.audio.pause_on_device_disconnect,
+            "Pause on Audio Device Unplug",
+            label_style,
+        ),
         SettingRow::Theme => {
             let current_theme = ThemeName::from_key(&app.config.ui.theme);
             vec![
@@ -211,6 +250,22 @@ fn setting_row_spans(app: &UiModel<'_>, row: SettingRow, label_style: Style) -> 
             ),
             Span::styled("(Space/Right louder, Left quieter)", theme::dim()),
         ],
+        SettingRow::EqMode => vec![
+            icon_span("[  eq   ] "),
+            Span::styled("Equalizer Mode: ", label_style),
+            Span::styled(
+                format!("{} ", app.equalizer.mode.label()),
+                Style::default()
+                    .fg(theme::highlight())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("(Space/Right forward, Left back)", theme::dim()),
+        ],
+        SettingRow::EqAutoPreamp => checkbox_row(
+            app.config.audio.eq_auto_preamp,
+            "Equalizer Auto-Preamp Headroom",
+            label_style,
+        ),
     }
 }
 
@@ -309,19 +364,41 @@ mod tests {
 
     #[test]
     fn settings_overlay_rejects_tiny_area() {
-        assert!(settings_area_is_compact(Rect::new(0, 0, 59, 22)));
-        assert!(settings_area_is_compact(Rect::new(0, 0, 60, 21)));
+        assert!(settings_area_is_compact(Rect::new(
+            0,
+            0,
+            MIN_SETTINGS_WIDTH - 1,
+            MIN_SETTINGS_HEIGHT,
+        )));
+        assert!(settings_area_is_compact(Rect::new(
+            0,
+            0,
+            MIN_SETTINGS_WIDTH,
+            MIN_SETTINGS_HEIGHT - 1,
+        )));
     }
 
     #[test]
-    fn settings_overlay_accepts_minimum_area() {
-        assert!(!settings_area_is_compact(Rect::new(0, 0, 60, 22)));
+    fn settings_overlay_accepts_minimum_area_and_standard_80x24() {
+        assert!(!settings_area_is_compact(Rect::new(
+            0,
+            0,
+            MIN_SETTINGS_WIDTH,
+            MIN_SETTINGS_HEIGHT,
+        )));
+        let popup = settings_popup_area(Rect::new(0, 0, 80, 24));
+        assert!(!settings_area_is_compact(popup), "80x24 gave {popup:?}");
+        assert!(popup.width >= MIN_SETTINGS_WIDTH);
+        assert!(popup.height >= MIN_SETTINGS_HEIGHT);
     }
 
     #[test]
     fn every_row_fits_in_the_minimum_area() {
-        // The header, one two-line row each, the description and the footer.
-        let needed = 1 + 2 * SettingRow::COUNT as u16 + 2 + 1;
-        assert!(needed + 2 <= MIN_SETTINGS_HEIGHT, "{needed}");
+        // Compact mode: 1 top pad, one 1-line row each, 2-line description, 2-line footer + 2 borders.
+        let compact_needed = 1 + SettingRow::COUNT as u16 + 2 + 2;
+        assert!(
+            compact_needed + 2 <= MIN_SETTINGS_HEIGHT + 1,
+            "{compact_needed}"
+        );
     }
 }

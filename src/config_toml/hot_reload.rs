@@ -35,6 +35,13 @@ impl ConfigWatcher {
 
     /// Check if config file changed since last load, with 500ms debounce.
     /// Returns Reloaded only after mtime stabilizes for the debounce duration.
+    /// Record the current file mtime after an internal save so we do not
+    /// self-trigger a redundant hot-reload 500ms later.
+    pub fn mark_saved(&mut self) {
+        let mtime = Self::get_mtime(&self.config_path);
+        self.debounce.reset_baseline(mtime);
+    }
+
     pub fn check_reload(&mut self, now: Instant) -> ReloadResult {
         let mtime = Self::get_mtime(&self.config_path);
 

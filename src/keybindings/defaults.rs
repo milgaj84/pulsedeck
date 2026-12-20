@@ -11,6 +11,9 @@ pub fn default_bindings() -> Vec<KeyBinding> {
     bindings.extend(search_mode_defaults());
     bindings.extend(command_palette_defaults());
     bindings.extend(sleep_timer_defaults());
+    bindings.extend(equalizer_defaults());
+    bindings.extend(equalizer_save_defaults());
+    bindings.extend(station_editor_defaults());
     bindings.extend(library_filter_defaults());
     bindings
 }
@@ -232,6 +235,24 @@ pub fn normal_mode_defaults() -> Vec<KeyBinding> {
             mode.clone(),
         ),
         bind(
+            KeySpec::Char('E'),
+            vec![],
+            Action::ToggleEqualizer,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('n'),
+            vec![],
+            Action::OpenAddStation,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('e'),
+            vec![Modifier::Ctrl],
+            Action::OpenEditStation,
+            mode.clone(),
+        ),
+        bind(
             KeySpec::Char('e'),
             vec![],
             Action::ExportLibrary,
@@ -318,6 +339,12 @@ pub fn search_mode_defaults() -> Vec<KeyBinding> {
             mode.clone(),
         ),
         bind(
+            KeySpec::Char('u'),
+            vec![Modifier::Ctrl],
+            Action::ClearInput,
+            mode.clone(),
+        ),
+        bind(
             KeySpec::Char('c'),
             vec![Modifier::Ctrl],
             Action::Quit,
@@ -401,6 +428,12 @@ pub fn command_palette_defaults() -> Vec<KeyBinding> {
             KeySpec::Named(NamedKey::Backspace),
             vec![],
             Action::CommandPaletteBackspace,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('u'),
+            vec![Modifier::Ctrl],
+            Action::ClearInput,
             mode.clone(),
         ),
         bind(
@@ -538,6 +571,275 @@ pub fn sleep_timer_defaults() -> Vec<KeyBinding> {
     ]
 }
 
+/// Equalizer overlay defaults extracted from `map_equalizer` in event.rs.
+pub fn equalizer_defaults() -> Vec<KeyBinding> {
+    let mode = InputMode::Equalizer;
+    vec![
+        bind(
+            KeySpec::Char('c'),
+            vec![Modifier::Ctrl],
+            Action::Quit,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Left),
+            vec![],
+            Action::EqPrevBand,
+            mode.clone(),
+        ),
+        bind(KeySpec::Char('h'), vec![], Action::EqPrevBand, mode.clone()),
+        bind(
+            KeySpec::Named(NamedKey::Right),
+            vec![],
+            Action::EqNextBand,
+            mode.clone(),
+        ),
+        bind(KeySpec::Char('l'), vec![], Action::EqNextBand, mode.clone()),
+        bind(
+            KeySpec::Named(NamedKey::Up),
+            vec![],
+            Action::EqBandUp,
+            mode.clone(),
+        ),
+        bind(KeySpec::Char('k'), vec![], Action::EqBandUp, mode.clone()),
+        bind(KeySpec::Char('+'), vec![], Action::EqBandUp, mode.clone()),
+        bind(KeySpec::Char('='), vec![], Action::EqBandUp, mode.clone()),
+        bind(
+            KeySpec::Named(NamedKey::Down),
+            vec![],
+            Action::EqBandDown,
+            mode.clone(),
+        ),
+        bind(KeySpec::Char('j'), vec![], Action::EqBandDown, mode.clone()),
+        bind(KeySpec::Char('-'), vec![], Action::EqBandDown, mode.clone()),
+        bind(
+            KeySpec::Char(' '),
+            vec![],
+            Action::EqToggleEnabled,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('p'),
+            vec![],
+            Action::EqCyclePreset,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('P'),
+            vec![],
+            Action::EqCyclePresetPrev,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('m'),
+            vec![],
+            Action::EqCycleMode,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('a'),
+            vec![],
+            Action::EqToggleAutoPreamp,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('s'),
+            vec![],
+            Action::EqStartSavePreset,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('d'),
+            vec![],
+            Action::EqDeletePreset,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('c'),
+            vec![],
+            Action::EqClearStationProfile,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('0'),
+            vec![],
+            Action::EqResetFlat,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('r'),
+            vec![],
+            Action::EqResetFlat,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Esc),
+            vec![],
+            Action::ToggleEqualizer,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Enter),
+            vec![],
+            Action::ToggleEqualizer,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('E'),
+            vec![],
+            Action::ToggleEqualizer,
+            mode.clone(),
+        ),
+        bind(KeySpec::Char('q'), vec![], Action::ToggleEqualizer, mode),
+    ]
+}
+
+/// Station editor modal defaults extracted from `map_station_editor` in event.rs.
+/// Inline EQ preset save prompt defaults.
+pub fn equalizer_save_defaults() -> Vec<KeyBinding> {
+    let mode = InputMode::EqualizerSave;
+    vec![
+        bind(
+            KeySpec::Char('c'),
+            vec![Modifier::Ctrl],
+            Action::Quit,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Esc),
+            vec![],
+            Action::EqSaveCancel,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Enter),
+            vec![],
+            Action::EqSaveConfirm,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Backspace),
+            vec![],
+            Action::EqSaveBackspace,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('u'),
+            vec![Modifier::Ctrl],
+            Action::ClearInput,
+            mode,
+        ),
+    ]
+}
+
+pub fn station_editor_defaults() -> Vec<KeyBinding> {
+    let mode = InputMode::StationEditor;
+    vec![
+        bind(
+            KeySpec::Char('c'),
+            vec![Modifier::Ctrl],
+            Action::Quit,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Esc),
+            vec![],
+            Action::StationEditorClose,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Enter),
+            vec![],
+            Action::StationEditorSubmit,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Tab),
+            vec![],
+            Action::StationEditorNextField,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Down),
+            vec![],
+            Action::StationEditorNextField,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Tab),
+            vec![Modifier::Shift],
+            Action::StationEditorPrevField,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Up),
+            vec![],
+            Action::StationEditorPrevField,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('t'),
+            vec![Modifier::Ctrl],
+            Action::StationEditorTestUrl,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('u'),
+            vec![Modifier::Ctrl],
+            Action::StationEditorClearField,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('w'),
+            vec![Modifier::Ctrl],
+            Action::StationEditorDeleteWord,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('a'),
+            vec![Modifier::Ctrl],
+            Action::StationEditorCursorHome,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('e'),
+            vec![Modifier::Ctrl],
+            Action::StationEditorCursorEnd,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Left),
+            vec![],
+            Action::StationEditorCursorLeft,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Right),
+            vec![],
+            Action::StationEditorCursorRight,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Home),
+            vec![],
+            Action::StationEditorCursorHome,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::End),
+            vec![],
+            Action::StationEditorCursorEnd,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Named(NamedKey::Backspace),
+            vec![],
+            Action::StationEditorBackspace,
+            mode,
+        ),
+    ]
+}
+
 /// Library filter defaults extracted from `map_library_filter` in event.rs.
 pub fn library_filter_defaults() -> Vec<KeyBinding> {
     let mode = InputMode::LibraryFilter;
@@ -570,6 +872,12 @@ pub fn library_filter_defaults() -> Vec<KeyBinding> {
             KeySpec::Named(NamedKey::Backspace),
             vec![],
             Action::LibraryFilterBackspace,
+            mode.clone(),
+        ),
+        bind(
+            KeySpec::Char('u'),
+            vec![Modifier::Ctrl],
+            Action::ClearInput,
             mode.clone(),
         ),
         bind(

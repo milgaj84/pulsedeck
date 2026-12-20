@@ -67,3 +67,17 @@ fn search_title_label(raw_query: &str) -> String {
         32,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_filter_title_reflects_query_and_count() {
+        let title = library_filter_title("čćž", 3);
+        assert!(title.contains("čćž"));
+        assert!(!title.contains("no matches"));
+        let empty = library_filter_title("čćž", 0);
+        assert!(empty.contains("no matches"));
+    }
+}

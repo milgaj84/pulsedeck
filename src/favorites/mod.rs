@@ -60,6 +60,19 @@ fn normalize_loaded_station(mut station: Station) -> Station {
     station.language = station.language.trim().to_string();
     station.codec = normalize_codec(&station.codec);
     station.homepage = station.homepage.trim().to_string();
+    station.favicon = station.favicon.trim().to_string();
+    station.eq_preset = station
+        .eq_preset
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    station.eq_bands = station.eq_bands.map(|bands| {
+        bands.map(|b| {
+            b.clamp(
+                crate::audio::equalizer::MIN_EQ_DB,
+                crate::audio::equalizer::MAX_EQ_DB,
+            )
+        })
+    });
     station
 }
 
@@ -92,6 +105,7 @@ pub fn resolve_parent_genre(subgenre: &str) -> &'static str {
 pub struct LibrarySummary {
     pub stations: usize,
     pub favorites: usize,
+    pub eq_profiles: usize,
     pub warnings: Vec<String>,
 }
 

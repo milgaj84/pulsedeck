@@ -314,7 +314,7 @@ fn parse_media(lines: &[&str], base: &Url) -> Result<MediaPlaylist, HlsError> {
                 range_end = range.offset + range.length;
             }
             segments.push(Segment {
-                seq: media_sequence + segments.len() as u64,
+                seq: media_sequence.saturating_add(segments.len() as u64),
                 uri: resolve(base, line)?,
                 range,
                 discontinuity: std::mem::take(&mut discontinuity),
@@ -1087,5 +1087,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn parse_media_saturates_extreme_media_sequence_without_overflow() {
+        let body = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:{}\n#EXTINF:6.0,\nseg0.ts\n#EXTINF:6.0,\nseg1.ts\n",
+            u64::MAX
+        );
+        let base = Url::parse("https://cdn.example/live.m3u8").unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        let parsed = parse_media(&lines, &base).unwrap();
+        assert_eq!(parsed.segments.len(), 2);
+        assert_eq!(parsed.segments[0].seq, u64::MAX);
+        assert_eq!(parsed.segments[1].seq, u64::MAX);
     }
 }

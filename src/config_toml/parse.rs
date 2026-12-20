@@ -97,6 +97,10 @@ fn parse_audio_section(
         .get("loudness_normalization")
         .and_then(|v| v.as_bool())
         .unwrap_or(defaults.loudness_normalization);
+    let pause_on_device_disconnect = sec
+        .get("pause_on_device_disconnect")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(defaults.pause_on_device_disconnect);
 
     let loudness_target_lufs = match sec.get("loudness_target_lufs").and_then(|v| v.as_integer()) {
         Some(raw) if (-30..=-10).contains(&raw) => raw as i8,
@@ -110,12 +114,134 @@ fn parse_audio_section(
         None => defaults.loudness_target_lufs,
     };
 
+    let eq_enabled = sec
+        .get("eq_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(defaults.eq_enabled);
+
+    let eq_mode = match sec.get("eq_mode").and_then(|v| v.as_str()) {
+        Some(raw) => match crate::audio::EqMode::from_key(raw) {
+            Some(mode) => mode.key().to_string(),
+            None => {
+                warnings.push(format!(
+                    "audio.eq_mode: '{raw}' is unknown, using '{}'",
+                    defaults.eq_mode
+                ));
+                defaults.eq_mode.clone()
+            }
+        },
+        None => defaults.eq_mode.clone(),
+    };
+
+    let eq_auto_preamp = sec
+        .get("eq_auto_preamp")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(defaults.eq_auto_preamp);
+
+    let mut eq_presets = std::collections::BTreeMap::new();
+    if let Some(table) = sec.get("eq_presets").and_then(|v| v.as_table()) {
+        for (raw_name, value) in table {
+            if eq_presets.len() >= crate::audio::equalizer::MAX_CUSTOM_PRESETS {
+                warnings.push(format!(
+                    "audio.eq_presets: maximum of {} custom presets reached, ignoring '{raw_name}'",
+                    crate::audio::equalizer::MAX_CUSTOM_PRESETS
+                ));
+                break;
+            }
+            let Some(name) = crate::audio::equalizer::sanitize_custom_preset_name(raw_name) else {
+                warnings.push(format!(
+                    "audio.eq_presets.{raw_name}: invalid or reserved preset name, skipped"
+                ));
+                continue;
+            };
+            match parse_eq_bands_array(value, &format!("audio.eq_presets.{raw_name}"), warnings) {
+                Some(bands) => {
+                    eq_presets.insert(name, bands);
+                }
+                None => {
+                    warnings.push(format!(
+                        "audio.eq_presets.{raw_name}: expected 5 integers, skipped"
+                    ));
+                }
+            }
+        }
+    }
+
+    let eq_preset = match sec.get("eq_preset").and_then(|v| v.as_str()) {
+        Some(raw) => match crate::audio::EqPreset::from_key(raw) {
+            Some(preset) => preset.key().to_string(),
+            None => {
+                if let Some((matched_name, _)) = eq_presets
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(raw.trim()))
+                {
+                    matched_name.clone()
+                } else {
+                    warnings.push(format!(
+                        "audio.eq_preset: '{raw}' is unknown, using '{}'",
+                        defaults.eq_preset
+                    ));
+                    defaults.eq_preset.clone()
+                }
+            }
+        },
+        None => defaults.eq_preset.clone(),
+    };
+
+    let eq_bands = match sec.get("eq_bands") {
+        Some(val) => match parse_eq_bands_array(val, "audio.eq_bands", warnings) {
+            Some(bands) => bands,
+            None => {
+                warnings.push("audio.eq_bands: expected 5 integers, using flat".to_string());
+                defaults.eq_bands
+            }
+        },
+        None => eq_presets
+            .get(&eq_preset)
+            .copied()
+            .or_else(|| {
+                crate::audio::EqPreset::from_key(&eq_preset).map(crate::audio::EqPreset::gains)
+            })
+            .unwrap_or(defaults.eq_bands),
+    };
+
     AudioConfig {
         output_device,
         default_volume,
         loudness_normalization,
         loudness_target_lufs,
+        eq_enabled,
+        eq_mode,
+        eq_auto_preamp,
+        eq_preset,
+        eq_bands,
+        eq_presets,
+        pause_on_device_disconnect,
     }
+}
+
+fn parse_eq_bands_array(
+    value: &toml::Value,
+    field_path: &str,
+    warnings: &mut Vec<String>,
+) -> Option<[i8; 5]> {
+    let arr = value.as_array()?;
+    if arr.len() != 5 {
+        return None;
+    }
+    let mut bands = [0i8; 5];
+    for (idx, item) in arr.iter().enumerate() {
+        let raw = item.as_integer()?;
+        if (-12..=12).contains(&raw) {
+            bands[idx] = raw as i8;
+        } else {
+            warnings.push(format!(
+                "{field_path}[{idx}]: '{raw}' is outside -12 to 12, clamped"
+            ));
+            bands[idx] = raw.clamp(-12, 12) as i8;
+        }
+    }
+    Some(bands)
 }
 
 fn clamp_volume(raw: i64, warnings: &mut Vec<String>) -> u8 {
@@ -280,19 +406,21 @@ fn parse_reconnect_backoff_seconds(
         return default;
     }
 
-    let mut result: Vec<u64> = arr
-        .iter()
-        .filter_map(|v| v.as_integer())
-        .map(|v| {
-            clamp_i64(
-                v,
+    let mut result: Vec<u64> = Vec::with_capacity(arr.len());
+    for v in arr {
+        match v.as_integer() {
+            Some(n) => result.push(clamp_i64(
+                n,
                 1,
                 60,
                 "playback.reconnect_backoff_seconds element",
                 warnings,
-            ) as u64
-        })
-        .collect();
+            ) as u64),
+            None => warnings.push(format!(
+                "Ignoring non-integer element `{v}` in playback.reconnect_backoff_seconds"
+            )),
+        }
+    }
 
     if result.is_empty() {
         return default;
@@ -509,6 +637,34 @@ mod tests {
         assert!(result.config.audio.loudness_normalization);
         assert_eq!(result.config.audio.loudness_target_lufs, -16);
         assert!(result.warnings.is_empty());
+    }
+
+    #[test]
+    fn malformed_eq_presets_and_invalid_eq_mode_produce_warnings_and_clamped_values() {
+        let toml = r#"
+[audio]
+eq_enabled = true
+eq_mode = "bogus_mode"
+eq_auto_preamp = false
+eq_bands = [-50, 0, 5, 12, 99]
+
+[audio.eq_presets]
+"Good Preset" = [20, -20, 0, 3, -3]
+"Wrong Len" = [1, 2, 3]
+"Bad Type" = "not an array"
+"   " = [1, 1, 1, 1, 1]
+"#;
+        let res = parse_toml(toml).expect("valid TOML");
+        assert_eq!(res.config.audio.eq_mode, "global");
+        assert!(!res.config.audio.eq_auto_preamp);
+        assert_eq!(res.config.audio.eq_bands, [-12, 0, 5, 12, 12]);
+        assert_eq!(
+            res.config.audio.eq_presets.get("Good Preset"),
+            Some(&[12, -12, 0, 3, -3])
+        );
+        assert!(!res.config.audio.eq_presets.contains_key("Wrong Len"));
+        assert!(!res.config.audio.eq_presets.contains_key("Bad Type"));
+        assert!(!res.warnings.is_empty());
     }
 
     #[test]

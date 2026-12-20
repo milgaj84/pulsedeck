@@ -51,10 +51,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let had_existing_target = path.exists();
 
     if had_existing_target {
-        if backup.exists() {
-            fs::remove_file(&backup)?;
-        }
-        if let Err(error) = fs::rename(path, &backup) {
+        // Copy current target to backup while keeping `path` continuously present for readers.
+        if let Err(error) = fs::copy(path, &backup) {
             let _ = fs::remove_file(&temp_path);
             return Err(error);
         }
@@ -62,9 +60,6 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
     if let Err(replace_error) = fs::rename(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
-        if had_existing_target && backup.exists() {
-            let _ = fs::rename(&backup, path);
-        }
         return Err(io::Error::new(
             replace_error.kind(),
             format!("could not replace {}: {replace_error}", path.display()),

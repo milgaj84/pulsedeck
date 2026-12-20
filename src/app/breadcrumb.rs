@@ -46,7 +46,11 @@ pub fn compute_breadcrumb(
         }
         InputMode::LibraryFilter => "Library > Filter".to_string(),
         InputMode::CommandPalette => "Command Palette".to_string(),
-        InputMode::Normal | InputMode::SleepTimer => match selected_genre {
+        InputMode::Normal
+        | InputMode::SleepTimer
+        | InputMode::Equalizer
+        | InputMode::EqualizerSave
+        | InputMode::StationEditor => match selected_genre {
             Some(genre) if genre != "All" => format!("Library > {}", genre),
             _ => "Library".to_string(),
         },
@@ -62,6 +66,8 @@ fn overlay_display_name(overlay: ActiveOverlay) -> Option<&'static str> {
         ActiveOverlay::RecentTracks => Some("Recent Tracks"),
         ActiveOverlay::PlaybackDoctor => Some("Playback Doctor"),
         ActiveOverlay::SleepTimer => Some("Sleep Timer"),
+        ActiveOverlay::Equalizer => Some("Equalizer"),
+        ActiveOverlay::StationEditor => Some("Station Editor"),
         ActiveOverlay::Keybindings => Some("Keybindings"),
     }
 }

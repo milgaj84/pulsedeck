@@ -37,8 +37,8 @@ pub(super) fn render_meta_details(
         .map(|s| s.country.clone())
         .unwrap_or_else(|| "N/A".to_string());
 
-    let filled = (app.player.buffer_percent / 10) as usize;
-    let empty = 10 - filled;
+    let filled = (app.player.buffer_percent.min(100) / 10) as usize;
+    let empty = 10usize.saturating_sub(filled);
     let bar = format!("{}{}", "█".repeat(filled), "░".repeat(empty));
 
     let mut lines = Vec::new();
@@ -75,4 +75,32 @@ pub(super) fn render_meta_details(
 
     let paragraph = Paragraph::new(lines).block(block);
     frame.render_widget(paragraph, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn render_meta_details_handles_playing_and_clamped_buffer_percent() {
+        let st = crate::radio::Station::basic("Test FM", "https://test.fm/1", "Jazz", "RS", 128);
+        let mut app = crate::app::App::new(crate::favorites::Library::in_memory(vec![st]));
+        app.playback.view.playing_url = Some("https://test.fm/1".to_string());
+        app.playback.view.state = PlaybackState::Playing;
+        app.playback.view.buffer_percent = 140;
+
+        let model = crate::ui::model::UiModel::from(&app);
+        let backend = TestBackend::new(60, 5);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_meta_details(f, f.area(), &model, true))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("PLAYING"));
+        assert!(rendered.contains("SIGNAL STATUS"));
+        assert!(rendered.contains("Jazz"));
+    }
 }

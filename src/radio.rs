@@ -1,6 +1,7 @@
 mod api;
 mod client;
 pub mod health_classifier;
+pub mod library_check;
 mod map;
 mod query;
 mod rank;

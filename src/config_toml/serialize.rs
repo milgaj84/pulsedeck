@@ -51,9 +51,50 @@ fn set_audio_section(table: &mut toml::map::Map<String, toml::Value>, audio: &Au
         toml::Value::Boolean(audio.loudness_normalization),
     );
     sec.insert(
+        "pause_on_device_disconnect".into(),
+        toml::Value::Boolean(audio.pause_on_device_disconnect),
+    );
+    sec.insert(
         "loudness_target_lufs".into(),
         toml::Value::Integer(i64::from(audio.loudness_target_lufs)),
     );
+    sec.insert("eq_enabled".into(), toml::Value::Boolean(audio.eq_enabled));
+    sec.insert("eq_mode".into(), toml::Value::String(audio.eq_mode.clone()));
+    sec.insert(
+        "eq_auto_preamp".into(),
+        toml::Value::Boolean(audio.eq_auto_preamp),
+    );
+    sec.insert(
+        "eq_preset".into(),
+        toml::Value::String(audio.eq_preset.clone()),
+    );
+    sec.insert(
+        "eq_bands".into(),
+        toml::Value::Array(
+            audio
+                .eq_bands
+                .iter()
+                .map(|&db| toml::Value::Integer(i64::from(db)))
+                .collect(),
+        ),
+    );
+    if audio.eq_presets.is_empty() {
+        sec.remove("eq_presets");
+    } else {
+        let mut presets_table = toml::map::Map::new();
+        for (name, bands) in &audio.eq_presets {
+            presets_table.insert(
+                name.clone(),
+                toml::Value::Array(
+                    bands
+                        .iter()
+                        .map(|&db| toml::Value::Integer(i64::from(db)))
+                        .collect(),
+                ),
+            );
+        }
+        sec.insert("eq_presets".into(), toml::Value::Table(presets_table));
+    }
 }
 
 fn set_ui_section(table: &mut toml::map::Map<String, toml::Value>, ui: &UiConfig) {

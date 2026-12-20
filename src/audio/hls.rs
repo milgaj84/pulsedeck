@@ -120,7 +120,10 @@ fn resolve_media_playlist(
 
 /// How long the decoder may wait for the next segment before giving up.
 fn idle_timeout(media: &MediaPlaylist) -> Duration {
-    (media.target_duration * 3).clamp(MIN_IDLE_TIMEOUT, MAX_IDLE_TIMEOUT)
+    media
+        .target_duration
+        .saturating_mul(3)
+        .clamp(MIN_IDLE_TIMEOUT, MAX_IDLE_TIMEOUT)
 }
 
 /// Play the HLS stream whose playlist (`body`, fetched from `playlist_url`)
@@ -245,7 +248,17 @@ pub(super) fn run(ctx: HlsContext<'_>, playlist_url: &str, body: Vec<u8>) {
         Box::new(move |error| send_failure(&event_tx, generation, error))
     };
     let level = Some(Arc::clone(&request.options.level));
-    match DecodePipeline::build(chained, sample_buffer, level, detection, Some(failures)) {
+    let eq = Some(Arc::clone(&request.options.eq));
+    let heartbeat = Some(Arc::clone(&request.options.playback_heartbeat));
+    match DecodePipeline::build_with_heartbeat(
+        chained,
+        sample_buffer,
+        level,
+        eq,
+        heartbeat,
+        detection,
+        Some(failures),
+    ) {
         Ok((decoded, mut format)) => {
             format.codec = format!("HLS {}", format.codec);
             let _ = event_tx.send(EngineEvent::Connected {
@@ -1110,5 +1123,15 @@ mod tests {
         assert_eq!(idle_timeout(&media(1)), MIN_IDLE_TIMEOUT);
         assert_eq!(idle_timeout(&media(6)), Duration::from_secs(18));
         assert_eq!(idle_timeout(&media(60)), MAX_IDLE_TIMEOUT);
+    }
+
+    #[test]
+    fn idle_timeout_saturates_on_extreme_target_duration() {
+        let media = MediaPlaylist {
+            target_duration: Duration::from_secs(u64::MAX),
+            end_list: false,
+            segments: vec![],
+        };
+        assert_eq!(idle_timeout(&media), MAX_IDLE_TIMEOUT);
     }
 }

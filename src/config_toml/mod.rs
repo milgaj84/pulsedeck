@@ -6,6 +6,8 @@ pub mod parse;
 pub mod serialize;
 pub mod validate;
 
+use std::collections::BTreeMap;
+
 /// Audio output settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioConfig {
@@ -16,6 +18,20 @@ pub struct AudioConfig {
     pub loudness_normalization: bool,
     /// The loudness to aim for, in whole LUFS (-30 to -10).
     pub loudness_target_lufs: i8,
+    /// Enable the 5-band graphic equalizer.
+    pub eq_enabled: bool,
+    /// Equalizer mode (`global`, `per_station`, `smart_auto`).
+    pub eq_mode: String,
+    /// Automatically attenuate preamp headroom when EQ bands are boosted.
+    pub eq_auto_preamp: bool,
+    /// Active equalizer preset key (built-in key, custom preset name, or `custom`).
+    pub eq_preset: String,
+    /// Band gains in whole dB (-12 to +12) for 60Hz, 250Hz, 1kHz, 4kHz, 12kHz.
+    pub eq_bands: [i8; 5],
+    /// User-defined named equalizer presets (`name -> [60Hz, 250Hz, 1kHz, 4kHz, 12kHz]`).
+    pub eq_presets: BTreeMap<String, [i8; 5]>,
+    /// Pause playback instead of falling back to speakers when the active output device disconnects.
+    pub pause_on_device_disconnect: bool,
 }
 
 /// The targets the settings screen offers (streaming services use -14 to -16;
@@ -29,6 +45,13 @@ impl Default for AudioConfig {
             default_volume: 80,
             loudness_normalization: true,
             loudness_target_lufs: -16,
+            eq_enabled: false,
+            eq_mode: "global".to_string(),
+            eq_auto_preamp: true,
+            eq_preset: "flat".to_string(),
+            eq_bands: [0, 0, 0, 0, 0],
+            eq_presets: BTreeMap::new(),
+            pause_on_device_disconnect: true,
         }
     }
 }

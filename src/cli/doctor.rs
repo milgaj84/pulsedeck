@@ -9,11 +9,13 @@ use crate::favorites::{Library, LibrarySummary};
 use anyhow::anyhow;
 use std::path::{Path, PathBuf};
 
-const FILES: [&str; 4] = [
+const FILES: [&str; 6] = [
     "pulsedeck.toml",
     "library.json",
     "ui-state.json",
     "keybindings.json",
+    "history.json",
+    "saved_tracks.json",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +81,18 @@ pub(super) struct DoctorInputs {
     pub keybindings: KeybindingsState,
     pub audio_devices: Vec<String>,
     pub configured_device: Option<String>,
+    pub pause_on_device_disconnect: bool,
+    pub loudness_normalization: bool,
+    pub loudness_target_lufs: i8,
+    pub eq_enabled: bool,
+    pub eq_mode: String,
+    pub eq_auto_preamp: bool,
+    pub eq_preset: String,
+    pub eq_bands: [i8; 5],
+    pub eq_custom_presets: usize,
+    pub media_controls: bool,
+    /// `Some(true/false)` on platforms compiled with MPRIS support; `None` elsewhere.
+    pub dbus_session_available: Option<bool>,
     pub library: Option<LibrarySummary>,
     /// `None` when the network check was not requested.
     pub network: Option<Vec<(String, Result<(), String>)>>,
@@ -181,6 +195,27 @@ fn config_section(inputs: &DoctorInputs) -> Option<Section> {
         }
     }
 
+    checks.push(
+        match (inputs.media_controls, inputs.dbus_session_available) {
+            (true, Some(true)) => check(
+                Status::Ok,
+                "media controls",
+                "enabled (MPRIS, D-Bus session bus detected)",
+            ),
+            (true, Some(false)) => check(
+                Status::Warn,
+                "media controls",
+                "enabled in config, but no D-Bus session bus detected",
+            ),
+            (false, Some(_)) => check(Status::Ok, "media controls", "disabled in config"),
+            (_, None) => check(
+                Status::Ok,
+                "media controls",
+                "not supported on this platform/build",
+            ),
+        },
+    );
+
     Some(Section {
         title: "Configuration",
         checks,
@@ -217,6 +252,62 @@ fn audio_section(inputs: &DoctorInputs) -> Option<Section> {
             Status::Warn,
             "configured output",
             format!("{configured} is not connected; playback falls back to the default device"),
+        )
+    });
+
+    checks.push(check(
+        Status::Ok,
+        "pause on unplug",
+        if inputs.pause_on_device_disconnect {
+            "enabled"
+        } else {
+            "disabled"
+        },
+    ));
+
+    checks.push(if inputs.loudness_normalization {
+        check(
+            Status::Ok,
+            "loudness",
+            format!("on (target {} LUFS)", inputs.loudness_target_lufs),
+        )
+    } else {
+        check(Status::Ok, "loudness", "off")
+    });
+
+    let eq_mode_label = crate::audio::EqMode::from_key(&inputs.eq_mode)
+        .map(crate::audio::EqMode::label)
+        .unwrap_or(&inputs.eq_mode);
+    let station_eq_profiles = inputs.library.as_ref().map(|l| l.eq_profiles).unwrap_or(0);
+    let mut eq_extras = Vec::new();
+    eq_extras.push(format!("mode: {eq_mode_label}"));
+    if inputs.eq_auto_preamp {
+        eq_extras.push("auto-preamp: on".to_string());
+    }
+    if inputs.eq_custom_presets > 0 {
+        eq_extras.push(format!("{} custom preset(s)", inputs.eq_custom_presets));
+    }
+    if station_eq_profiles > 0 {
+        eq_extras.push(format!("{station_eq_profiles} station profile(s)"));
+    }
+    checks.push(if inputs.eq_enabled {
+        let preset_label = crate::audio::EqPreset::from_key(&inputs.eq_preset)
+            .map(crate::audio::EqPreset::label)
+            .unwrap_or(&inputs.eq_preset);
+        let [b0, b1, b2, b3, b4] = inputs.eq_bands;
+        check(
+            Status::Ok,
+            "equalizer",
+            format!(
+                "on ({preset_label}: {b0:+}/{b1:+}/{b2:+}/{b3:+}/{b4:+} dB; {})",
+                eq_extras.join(", ")
+            ),
+        )
+    } else {
+        check(
+            Status::Ok,
+            "equalizer",
+            format!("off ({})", eq_extras.join(", ")),
         )
     });
 
@@ -335,12 +426,36 @@ pub(super) fn collect_inputs(
         .as_deref()
         .and_then(Path::parent)
         .map(crate::config_toml::io::load_config);
-    let (config_warnings, configured_device) = match loaded {
-        Some(result) => (result.warnings, result.config.audio.output_device),
-        None => (Vec::new(), None),
+    let (config_warnings, effective_config) = match loaded {
+        Some(result) => (result.warnings, result.config),
+        None => (Vec::new(), crate::config_toml::AppConfig::default()),
     };
+    let configured_device = effective_config.audio.output_device;
+    let pause_on_device_disconnect = effective_config.audio.pause_on_device_disconnect;
+    let loudness_normalization = effective_config.audio.loudness_normalization;
+    let loudness_target_lufs = effective_config.audio.loudness_target_lufs;
+    let eq_enabled = effective_config.audio.eq_enabled;
+    let eq_mode = effective_config.audio.eq_mode;
+    let eq_auto_preamp = effective_config.audio.eq_auto_preamp;
+    let eq_preset = effective_config.audio.eq_preset;
+    let eq_bands = effective_config.audio.eq_bands;
+    let eq_custom_presets = effective_config.audio.eq_presets.len();
+    let media_controls = effective_config.ui.media_controls;
 
-    let keybindings = match found("keybindings.json") {
+    let custom_kb_path = effective_config
+        .keybindings
+        .path
+        .as_deref()
+        .and_then(|raw| {
+            let p = PathBuf::from(raw);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                config_dir.as_ref()?.join(p)
+            };
+            resolved.exists().then_some(resolved)
+        });
+    let keybindings = match custom_kb_path.or_else(|| found("keybindings.json")) {
         None => KeybindingsState::NotFound,
         Some(path) => match super::validate_keybindings_file(&path) {
             Ok(warnings) if warnings.is_empty() => KeybindingsState::Valid,
@@ -361,9 +476,51 @@ pub(super) fn collect_inputs(
         keybindings,
         audio_devices,
         configured_device,
+        pause_on_device_disconnect,
+        loudness_normalization,
+        loudness_target_lufs,
+        eq_enabled,
+        eq_mode,
+        eq_auto_preamp,
+        eq_preset,
+        eq_bands,
+        eq_custom_presets,
+        media_controls,
+        dbus_session_available: detect_dbus_session(),
         library,
         network,
     }
+}
+
+#[cfg(all(
+    feature = "mpris",
+    any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )
+))]
+fn detect_dbus_session() -> Option<bool> {
+    let has_env = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+    let has_socket = std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|dir| PathBuf::from(dir).join("bus").exists());
+    Some(has_env || has_socket)
+}
+
+#[cfg(not(all(
+    feature = "mpris",
+    any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )
+)))]
+fn detect_dbus_session() -> Option<bool> {
+    None
 }
 
 /// Probe each Radio Browser server. Runs on its own thread because the
@@ -437,9 +594,21 @@ mod tests {
             keybindings: KeybindingsState::NotFound,
             audio_devices: vec!["Speakers".to_string()],
             configured_device: None,
+            pause_on_device_disconnect: true,
+            loudness_normalization: true,
+            loudness_target_lufs: -16,
+            eq_enabled: false,
+            eq_mode: "global".to_string(),
+            eq_auto_preamp: true,
+            eq_preset: "flat".to_string(),
+            eq_bands: [0, 0, 0, 0, 0],
+            eq_custom_presets: 0,
+            media_controls: true,
+            dbus_session_available: Some(true),
             library: Some(LibrarySummary {
                 stations: 12,
                 favorites: 3,
+                eq_profiles: 0,
                 warnings: vec![],
             }),
             network: None,
@@ -589,6 +758,7 @@ mod tests {
         inputs.library = Some(LibrarySummary {
             stations: 0,
             favorites: 0,
+            eq_profiles: 0,
             warnings: vec!["Could not parse library.json: x; recovered".to_string()],
         });
 
@@ -663,10 +833,12 @@ mod tests {
         assert_eq!(inputs.config_dir, Some(cfg.clone()));
         assert_eq!(inputs.configured_device.as_deref(), Some("USB DAC"));
         assert_eq!(inputs.library.as_ref().map(|l| l.stations), Some(1));
-        assert!(inputs
-            .files
-            .iter()
-            .all(|(name, path)| { (*name == "ui-state.json") == path.is_none() }));
+        assert!(inputs.files.iter().all(|(name, path)| {
+            matches!(
+                *name,
+                "ui-state.json" | "history.json" | "saved_tracks.json"
+            ) == path.is_none()
+        }));
         assert!(!matches!(inputs.keybindings, KeybindingsState::Valid));
         assert_eq!(dir_listing(&cfg), before);
     }
@@ -694,5 +866,39 @@ mod tests {
 
         assert_eq!(inputs.legacy_dirs, vec![root.join("driftfm")]);
         assert!(!root.join("pulsedeck").exists());
+    }
+
+    #[test]
+    fn report_includes_loudness_and_media_controls_status() {
+        let mut inputs = base_inputs();
+        inputs.loudness_normalization = true;
+        inputs.loudness_target_lufs = -18;
+        inputs.media_controls = true;
+        inputs.dbus_session_available = Some(true);
+
+        let report = build_report(&inputs);
+        let loudness = find(&report, "loudness");
+        assert_eq!(loudness.len(), 1);
+        assert_eq!(loudness[0].status, Status::Ok);
+        assert!(loudness[0].detail.contains("-18 LUFS"));
+
+        let media = find(&report, "media controls");
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].status, Status::Ok);
+        assert!(media[0].detail.contains("D-Bus"));
+
+        inputs.loudness_normalization = false;
+        inputs.dbus_session_available = Some(false);
+        let warn_report = build_report(&inputs);
+        assert_eq!(find(&warn_report, "loudness")[0].detail, "off");
+        assert_eq!(find(&warn_report, "media controls")[0].status, Status::Warn);
+
+        inputs.media_controls = false;
+        let off_report = build_report(&inputs);
+        assert_eq!(find(&off_report, "media controls")[0].status, Status::Ok);
+        assert_eq!(
+            find(&off_report, "media controls")[0].detail,
+            "disabled in config"
+        );
     }
 }

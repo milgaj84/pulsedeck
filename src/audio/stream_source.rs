@@ -1,4 +1,4 @@
-use super::metadata::parse_stream_title;
+use super::metadata::{decode_icy_metadata, parse_stream_title};
 use super::types::{EngineEvent, Generation};
 
 use std::io::{self, Read, Seek, SeekFrom};
@@ -55,6 +55,7 @@ impl IcyDemux {
 pub(super) struct StreamSource<R: Read> {
     inner: R,
     icy: Option<IcyDemux>,
+    icy_poisoned: bool,
     generation: Generation,
     active_generation: Arc<AtomicU64>,
     event_tx: mpsc::Sender<EngineEvent>,
@@ -76,6 +77,7 @@ impl<R: Read> StreamSource<R> {
             generation,
             active_generation,
             event_tx,
+            icy_poisoned: false,
             last_title: None,
         }
     }
@@ -86,14 +88,20 @@ impl<R: Read> StreamSource<R> {
     fn read_exact_inner(&mut self, buf: &mut [u8]) -> io::Result<()> {
         let mut filled = 0;
         while filled < buf.len() {
-            let n = self.inner.read(&mut buf[filled..])?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "stream ended inside ICY metadata block",
-                ));
+            if self.active_generation.load(SeqCst) != self.generation {
+                return Err(io::Error::other("Abandoned"));
             }
-            filled += n;
+            match self.inner.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "stream ended inside ICY metadata block",
+                    ));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -114,18 +122,17 @@ impl<R: Read> StreamSource<R> {
             let mut body = vec![0u8; body_len];
             self.read_exact_inner(&mut body)?;
 
-            // Parse title, ignoring non-UTF-8 metadata blocks.
-            if let Ok(meta_str) = String::from_utf8(body) {
-                if let Some(title) = parse_stream_title(&meta_str) {
-                    // Only emit an event when the title actually changes.
-                    let changed = self.last_title.as_deref() != Some(title.as_str());
-                    if changed {
-                        self.last_title = Some(title.clone());
-                        let _ = self.event_tx.send(EngineEvent::TrackChanged {
-                            generation: self.generation,
-                            title,
-                        });
-                    }
+            // Decode UTF-8 or Windows-1252/Latin-1 ICY metadata blocks cleanly.
+            let meta_str = decode_icy_metadata(&body);
+            if let Some(title) = parse_stream_title(&meta_str) {
+                // Only emit an event when the title actually changes.
+                let changed = self.last_title.as_deref() != Some(title.as_str());
+                if changed {
+                    self.last_title = Some(title.clone());
+                    let _ = self.event_tx.send(EngineEvent::TrackChanged {
+                        generation: self.generation,
+                        title,
+                    });
                 }
             }
         }
@@ -147,11 +154,27 @@ impl<R: Read> Read for StreamSource<R> {
         }
 
         // Fast path: no ICY demux.
+        if self.icy.is_none() {
+            loop {
+                if self.active_generation.load(SeqCst) != self.generation {
+                    return Err(io::Error::other("Abandoned"));
+                }
+                match self.inner.read(buf) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    other => return other,
+                }
+            }
+        }
         let Some(ref mut demux) = self.icy else {
-            return self.inner.read(buf);
+            return Err(io::Error::other("ICY demux state lost"));
         };
 
         // If we're exactly at a metadata boundary, consume the block first.
+        if self.icy_poisoned {
+            return Err(io::Error::other(
+                "ICY stream desynchronized after metadata read error",
+            ));
+        }
         if demux.bytes_until_next_meta == 0 {
             // We need a mutable borrow of both `self` fields simultaneously, so
             // we take the demux out, operate, and put it back.
@@ -160,7 +183,10 @@ impl<R: Read> Read for StreamSource<R> {
             };
             let result = self.consume_metadata_block(&mut demux_owned);
             self.icy = Some(demux_owned);
-            result?;
+            if let Err(err) = result {
+                self.icy_poisoned = true;
+                return Err(err);
+            }
         }
 
         // Deliver at most `bytes_until_next_meta` audio bytes so we never
@@ -169,7 +195,16 @@ impl<R: Read> Read for StreamSource<R> {
             return Err(io::Error::other("ICY demux state lost after restore"));
         };
         let max = buf.len().min(demux.bytes_until_next_meta);
-        let n = self.inner.read(&mut buf[..max])?;
+        let n = loop {
+            if self.active_generation.load(SeqCst) != self.generation {
+                return Err(io::Error::other("Abandoned"));
+            }
+            match self.inner.read(&mut buf[..max]) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        };
         demux.bytes_until_next_meta -= n;
         Ok(n)
     }
@@ -681,5 +716,41 @@ mod tests {
                 prop_assert_eq!(err.to_string(), "Abandoned");
             }
         }
+    }
+
+    #[test]
+    fn read_retries_on_eintr_without_dropping_stream() {
+        struct FlakyEintrReader {
+            eintr_left: usize,
+            payload: &'static [u8],
+            pos: usize,
+        }
+        impl Read for FlakyEintrReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.eintr_left > 0 {
+                    self.eintr_left -= 1;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+                }
+                let rem = &self.payload[self.pos..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let reader = FlakyEintrReader {
+            eintr_left: 3,
+            payload: b"live-audio-bytes",
+            pos: 0,
+        };
+        let active = Arc::new(AtomicU64::new(1));
+        let (tx, _rx) = mpsc::channel();
+        let mut src = StreamSource::new(reader, None, 1, active, tx);
+        let mut out = [0u8; 16];
+        let n = src
+            .read(&mut out)
+            .expect("EINTR must be retried transparently");
+        assert_eq!(&out[..n], b"live-audio-bytes");
     }
 }

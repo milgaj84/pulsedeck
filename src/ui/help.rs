@@ -136,6 +136,10 @@ fn playback_rows() -> Vec<Row<'static>> {
         shortcut("Alt+1–5", "Play station from preset slot 1–5"),
         shortcut("Ctrl+1–5", "Assign playing station to slot 1–5"),
         shortcut("t", "Open sleep timer panel"),
+        shortcut(
+            "E",
+            "Open 5-band equalizer (p/P preset, m mode, a preamp, s/d/c)",
+        ),
     ]
 }
 
@@ -143,10 +147,15 @@ fn library_rows() -> Vec<Row<'static>> {
     vec![
         shortcut("Up/Down · j/k", "Move selection"),
         shortcut("Tab / Shift+Tab", "Change genre category"),
-        shortcut("Ctrl+l", "Library filter (fuzzy search saved stations)"),
+        shortcut("Ctrl+l", "Library filter (name, genre, tags, or @group)"),
         shortcut("S", "Cycle sort mode"),
         shortcut("*", "Toggle favorite (★ pin to top)"),
         shortcut("{n}G / {n}Enter", "Jump to row number (vim-style)"),
+        shortcut("n", "Add custom station (Ctrl+t test URL, paste supported)"),
+        shortcut(
+            "Ctrl+e",
+            "Edit selected station (tags, URL, cursor editing)",
+        ),
         shortcut("f", "Remove selected station"),
         shortcut("u", "Undo most recent removal"),
         shortcut("i", "Station details"),
@@ -161,7 +170,10 @@ fn library_rows() -> Vec<Row<'static>> {
 fn search_rows() -> Vec<Row<'static>> {
     vec![
         shortcut("/ · Ctrl+f · F3", "Open worldwide station search"),
-        shortcut(": · Ctrl+p", "Open command palette"),
+        shortcut(
+            ": · Ctrl+p · Ctrl+k",
+            "Command palette & fuzzy quick-switcher",
+        ),
         shortcut(
             "Type",
             "Search by name, tag, city, or country (spaces are fine)",
@@ -198,6 +210,14 @@ fn settings_rows() -> Vec<Row<'static>> {
         shortcut("Theme", "Retrowave, Catppuccin ×4, Terminal"),
         shortcut("Metadata", "Toggle ICY now-playing metadata"),
         shortcut("Loudness", "Even out station loudness; pick the target"),
+        shortcut(
+            "EQ Mode",
+            "Global, Per-Station, or Smart Auto by genre/tags",
+        ),
+        shortcut(
+            "EQ Preamp",
+            "Auto headroom attenuation when boosting EQ bands",
+        ),
         section("Customization"),
         note("Keybindings can be customized via keybindings.json"),
     ]

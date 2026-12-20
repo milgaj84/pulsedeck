@@ -78,6 +78,25 @@ fn load_from_toml(path: &Path) -> LoadResult {
         },
         Err(err) => {
             let warning = format!("Could not parse {}: {err}", path.display());
+            let backup = crate::persistence::backup_path(path);
+            if let Ok(bak_content) = fs::read_to_string(&backup) {
+                if let Ok(ParseResult {
+                    config,
+                    preserved,
+                    mut warnings,
+                }) = parse_toml(&bak_content)
+                {
+                    warnings.insert(
+                        0,
+                        format!("{warning} (recovered settings from {})", backup.display()),
+                    );
+                    return LoadResult {
+                        config,
+                        preserved,
+                        warnings,
+                    };
+                }
+            }
             LoadResult {
                 config: AppConfig::default(),
                 preserved: toml::Value::Table(toml::map::Map::new()),

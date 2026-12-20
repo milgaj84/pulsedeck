@@ -48,6 +48,10 @@ const MOMENTARY_SECS: f32 = 0.4;
 /// After the stream's format changes the gain is held while the meter refills.
 const FORMAT_CHANGE_HOLD_SECS: f32 = 3.0;
 
+/// Rate (dB/s) at which gain glides back to 0 dB when switched off mid-stream
+/// (120 dB/s finishes a full 12 dB cut in 100 ms without an audible click).
+const DISABLE_RAMP_DB_PER_SEC: f32 = 120.0;
+
 /// Peaks are limited to this level (-1 dBFS).
 const LIMITER_CEILING: f32 = 0.891_25;
 const LIMITER_ATTACK_SECS: f32 = 0.001;
@@ -102,6 +106,11 @@ impl LevelControl {
     /// The gain being applied, in dB (0 when switched off).
     pub fn gain_db(&self) -> f32 {
         self.gain_centi_db.load(Relaxed) as f32 / 100.0
+    }
+
+    /// Reset the reported gain to 0 dB when playback stops or switches stations.
+    pub fn reset_gain(&self) {
+        self.gain_centi_db.store(0, Relaxed);
     }
 
     fn publish_gain(&self, gain_db: f32) {
@@ -223,8 +232,46 @@ impl FrameProcessor for Leveller {
             && info.rate >= 8_000
             && !frame.is_empty()
             && frame.len().is_multiple_of(channels);
-        if !self.control.enabled() || !usable {
-            if self.meter.is_some() || self.gain_db != 0.0 {
+        if !usable {
+            if self.meter.is_some() || self.gain_db != 0.0 || (self.applied - 1.0).abs() > 1e-4 {
+                self.reset();
+            }
+            return;
+        }
+
+        if !self.control.enabled() {
+            if self.gain_db.abs() > 1e-3 || (self.applied - 1.0).abs() > 1e-4 {
+                let secs = (frame.len() / channels) as f32 / info.rate as f32;
+                let max_step_db = DISABLE_RAMP_DB_PER_SEC * secs;
+                let next_db = if self.gain_db.abs() <= max_step_db {
+                    0.0
+                } else {
+                    self.gain_db - self.gain_db.signum() * max_step_db
+                };
+                let from = self.applied;
+                let to = if next_db == 0.0 {
+                    1.0
+                } else {
+                    10f32.powf(next_db / 20.0)
+                };
+                let count = frame.len() / channels;
+                for (index, samples) in frame.chunks_exact_mut(channels).enumerate() {
+                    let gain = from + (to - from) * (index + 1) as f32 / count as f32;
+                    for sample in samples.iter_mut() {
+                        *sample = if sample.is_finite() {
+                            (*sample * gain).clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                self.applied = to;
+                self.gain_db = next_db;
+                self.limit = 1.0;
+                self.meter = None;
+                self.hold_secs = 0.0;
+                self.control.publish_gain(next_db);
+            } else if self.meter.is_some() || self.gain_db != 0.0 {
                 self.reset();
             }
             return;
@@ -516,13 +563,56 @@ mod tests {
         assert!(control.gain_db() > 5.0);
 
         control.set(false, -16.0);
+        // Allow the short ramp back to unity gain (~80 ms) to finish.
+        run(&mut leveller, &steady(-24.0, 0.5), 2, RATE);
+        assert_eq!(control.gain_db(), 0.0);
         let output = run(&mut leveller, &input[..FRAME * 2], 2, RATE);
         assert_eq!(output, &input[..FRAME * 2]);
-        assert_eq!(control.gain_db(), 0.0);
 
         control.set(true, -16.0);
         run(&mut leveller, &input, 2, RATE);
         assert!(control.gain_db() > 0.0, "it starts over");
+    }
+
+    #[test]
+    fn switching_off_ramps_gain_smoothly_without_step_jump() {
+        let (mut leveller, control) = leveller(true, -16.0);
+        // Build up a strong cut on a loud stream.
+        let loud = steady(-6.0, 40.0);
+        let before = run(&mut leveller, &loud, 2, RATE);
+        assert!(control.gain_db() < -6.0, "{}", control.gain_db());
+
+        // Switch off mid-stream on a constant DC signal so any abrupt jump is obvious.
+        let mut dc_a = vec![0.4_f32; 512 * 2];
+        leveller.process(
+            &mut dc_a,
+            SignalInfo {
+                channels: 2,
+                rate: RATE,
+            },
+        );
+        let last_before_off = dc_a[dc_a.len() - 2];
+
+        control.set(false, -16.0);
+        let mut dc_b = vec![0.4_f32; 512 * 2];
+        leveller.process(
+            &mut dc_b,
+            SignalInfo {
+                channels: 2,
+                rate: RATE,
+            },
+        );
+        let first_after_off = dc_b[0];
+        let jump = (first_after_off - last_before_off).abs();
+        assert!(
+            jump < 0.01,
+            "expected smooth ramp on disable, got jump {jump} ({last_before_off} -> {first_after_off}, prev len {})",
+            before.len()
+        );
+        // Still ramping after 32 ms, then settles to 0 dB after ~100 ms.
+        assert!(control.gain_db() < 0.0);
+        run(&mut leveller, &vec![0.4_f32; 4096 * 2], 2, RATE);
+        assert_eq!(control.gain_db(), 0.0);
     }
 
     #[test]

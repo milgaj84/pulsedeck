@@ -323,6 +323,43 @@ impl App {
         app
     }
 
+    /// Adaptive TUI poll interval: stays at `active_tick` while playback or
+    /// animations/network tasks are active, and relaxes to an energy-saving
+    /// idle cadence when paused or stopped (crossterm still wakes instantly on
+    /// any key, paste, or resize event).
+    pub fn recommended_poll_interval(
+        &self,
+        active_tick: std::time::Duration,
+    ) -> std::time::Duration {
+        const IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(200);
+
+        let playback_active = matches!(
+            self.playback.view.state,
+            PlaybackState::Playing | PlaybackState::Connecting | PlaybackState::FadingOut { .. }
+        );
+        let visualizer_settling = self
+            .ui
+            .visualizer_peaks
+            .iter()
+            .chain(self.ui.visualizer_peak_holds.iter())
+            .any(|&v| v > 0.005);
+        let async_activity = self.search.searching_api
+            || self.search.pending_api_search.is_some()
+            || self.discover_fetch_pending.is_some()
+            || self
+                .playback
+                .reconnect
+                .next_retry_in_secs(std::time::Instant::now())
+                .is_some()
+            || self.ui.notice.current.is_some();
+
+        if playback_active || visualizer_settling || async_activity {
+            active_tick
+        } else {
+            IDLE_TICK.max(active_tick)
+        }
+    }
+
     pub fn should_quit(&self) -> bool {
         self.ui.should_quit
     }
@@ -339,6 +376,8 @@ impl App {
         self.sync_output_device();
         self.sync_stream_metadata();
         self.sync_loudness();
+        self.sync_pause_on_device_disconnect();
+        self.sync_equalizer();
         self.sync_volume();
     }
 
@@ -393,6 +432,7 @@ impl App {
         self.playback.elapsed_timer.start();
         if self.send_audio_command(AudioCommand::Play(url)) {
             self.sync_volume();
+            self.sync_equalizer();
         }
     }
 
@@ -772,5 +812,15 @@ pub(crate) mod tests {
         let app = App::from_parts(parts);
 
         assert_eq!(app.sort_mode, SortMode::FavoritesFirst);
+    }
+
+    #[test]
+    fn from_parts_syncs_pause_on_device_disconnect_setting_to_audio_engine() {
+        let mut parts = test_parts(Library::in_memory(vec![]));
+        parts.config.audio.pause_on_device_disconnect = false;
+        parts.audio = Box::new(crate::audio::MockAudioSink::new());
+        let app = App::from_parts(parts);
+        assert!(!app.config.audio.pause_on_device_disconnect);
+        assert!(app.sync_pause_on_device_disconnect());
     }
 }

@@ -73,8 +73,23 @@ mod property_tests {
             prop::collection::vec("[a-z]{1,20}", 0..=5),
             prop::collection::vec("[A-Z]{2}", 0..=5),
         );
+        let eq = (
+            any::<bool>(),
+            prop::sample::select(vec![
+                "global".to_string(),
+                "per_station".to_string(),
+                "smart_auto".to_string(),
+            ]),
+            any::<bool>(),
+            prop::array::uniform5(-12i8..=12i8),
+            prop::collection::btree_map(
+                "[A-Za-z][A-Za-z0-9 ]{1,12}",
+                prop::array::uniform5(-12i8..=12i8),
+                0..=4,
+            ),
+        );
 
-        (base, playback_ext, discover).prop_map(
+        (base, playback_ext, discover, eq).prop_map(
             |(
                 (
                     output_device,
@@ -94,11 +109,24 @@ mod property_tests {
                     device_recovery_delay_ms,
                 ),
                 (genre_weight, tag_weight, country_weight, exclude_tags, exclude_countries),
+                (eq_enabled, eq_mode, eq_auto_preamp, eq_bands, raw_presets),
             )| {
+                let eq_presets: std::collections::BTreeMap<String, [i8; 5]> = raw_presets
+                    .into_iter()
+                    .filter_map(|(k, v)| {
+                        crate::audio::equalizer::sanitize_custom_preset_name(&k)
+                            .map(|clean| (clean, v))
+                    })
+                    .collect();
                 AppConfig {
                     audio: AudioConfig {
                         output_device,
                         default_volume,
+                        eq_enabled,
+                        eq_mode,
+                        eq_auto_preamp,
+                        eq_bands,
+                        eq_presets,
                         ..AudioConfig::default()
                     },
                     ui: UiConfig {

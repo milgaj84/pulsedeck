@@ -4,6 +4,7 @@ pub(crate) mod breadcrumb;
 mod command_palette;
 mod discover;
 pub mod doctor_suggestions;
+mod equalizer;
 mod favorites_actions;
 mod hot_reload;
 mod idle;
@@ -31,6 +32,7 @@ mod settings;
 mod settings_undo;
 mod sleep_timer;
 mod startup;
+mod station_editor;
 mod types;
 mod ui_runtime;
 mod ui_state;
@@ -56,8 +58,9 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-pub use command_palette::{command_label, CommandPaletteState, PaletteCommand};
+pub use command_palette::{CommandPaletteState, PaletteEntry};
 pub use discover::DiscoverFetchRequest;
+pub use equalizer::EffectiveEq;
 pub use nav::Navigation;
 pub use notice::NoticeState;
 pub use overlays::{ActiveOverlay, Overlays};
@@ -71,7 +74,12 @@ pub use search::SearchState;
 #[cfg(test)]
 pub(crate) use settings_undo::SettingSnapshot;
 pub use settings_undo::SettingsUndoStack;
-pub use sleep_timer::{SleepTimer, SLEEP_MAX_MINUTES, SLEEP_PRESETS, SLEEP_STEP_MINUTES};
+pub use sleep_timer::{
+    SleepTimer, SLEEP_FADE_OUT_WINDOW, SLEEP_MAX_MINUTES, SLEEP_PRESETS, SLEEP_STEP_MINUTES,
+};
+pub use station_editor::{
+    StationEditorField, StationEditorMode, StationEditorState, StationUrlTestStatus,
+};
 pub use types::{
     AppNotice, DecoderState, DisplayMode, InputMode, LayoutMode, PlaybackDiagnostics,
     PlaybackState, SearchStatus, SettingRow,

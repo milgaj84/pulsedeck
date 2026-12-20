@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::equalizer::EqControl;
 use super::loudness::LevelControl;
 use super::output::normalize_output_device_name;
 use super::output_manager::OutputManager;
@@ -21,6 +22,9 @@ use super::volume::{clamp_volume, VolumeRamp};
 use super::{AudioCommand, AudioStatus};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// If a `Playing` stream decodes zero frames for this long, assume the stream
+/// or output device stalled silently and trigger automatic recovery.
+const PLAYBACK_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn default_prebuffer_config() -> PrebufferConfig {
     PrebufferConfig {
@@ -60,6 +64,11 @@ pub(super) struct EngineLoop {
     event_tx: mpsc::Sender<EngineEvent>,
     sample_buffer: Arc<Mutex<VecDeque<f32>>>,
     pause_after_connect: bool,
+    last_heartbeat_value: u64,
+    last_heartbeat_at: std::time::Instant,
+    stall_timeout: Duration,
+    pause_on_device_disconnect: bool,
+    needs_reconnect_on_resume: bool,
 }
 
 impl EngineLoop {
@@ -81,6 +90,11 @@ impl EngineLoop {
             event_tx,
             sample_buffer,
             pause_after_connect: false,
+            last_heartbeat_value: 0,
+            last_heartbeat_at: std::time::Instant::now(),
+            stall_timeout: PLAYBACK_STALL_TIMEOUT,
+            pause_on_device_disconnect: true,
+            needs_reconnect_on_resume: false,
         }
     }
 
@@ -90,9 +104,11 @@ impl EngineLoop {
         sample_buffer: Arc<Mutex<VecDeque<f32>>>,
         recovery_config: DeviceRecoveryConfig,
         level: Arc<LevelControl>,
+        eq: Arc<EqControl>,
     ) {
         let mut engine = Self::new(status_tx, sample_buffer, recovery_config);
         engine.options.level = level;
+        engine.options.eq = eq;
 
         loop {
             match cmd_rx.recv_timeout(POLL_INTERVAL) {
@@ -110,6 +126,7 @@ impl EngineLoop {
             if matches!(engine.state, EngineState::Playing { .. })
                 && engine.output.is_sink_drained()
             {
+                engine.supervisor.abandon();
                 engine.output.stop();
                 engine.pause_after_connect = false;
                 engine.transition_to(EngineState::Idle);
@@ -124,6 +141,7 @@ impl EngineLoop {
     fn handle_command(&mut self, command: AudioCommand) {
         match command {
             AudioCommand::Play(url) => {
+                self.needs_reconnect_on_resume = false;
                 self.output.stop();
                 self.start_connection(url, false);
             }
@@ -136,13 +154,24 @@ impl EngineLoop {
             }
             AudioCommand::Resume => {
                 if let EngineState::Paused { generation, url } = self.state.clone() {
-                    self.output.resume();
-                    self.volume.begin_fade_in();
-                    self.transition_to(EngineState::Playing { generation, url });
-                    self.emit(AudioStatus::Playing);
+                    if self.needs_reconnect_on_resume {
+                        self.needs_reconnect_on_resume = false;
+                        self.fail_or_recover(
+                            EngineError::Output("reopening audio output device".to_string()),
+                            Some(url),
+                            false,
+                        );
+                    } else {
+                        self.volume.begin_fade_in_from_zero();
+                        self.output.apply_volume_ramp(&mut self.volume);
+                        self.output.resume();
+                        self.transition_to(EngineState::Playing { generation, url });
+                        self.emit(AudioStatus::Playing);
+                    }
                 }
             }
             AudioCommand::Stop => {
+                self.needs_reconnect_on_resume = false;
                 self.pause_after_connect = false;
                 self.supervisor.abandon();
                 self.output.stop();
@@ -165,6 +194,16 @@ impl EngineLoop {
                 target_lufs,
             } => {
                 self.options.level.set(enabled, target_lufs);
+            }
+            AudioCommand::SetEqualizer {
+                enabled,
+                gains_db,
+                auto_preamp,
+            } => {
+                self.options.eq.set(enabled, gains_db, auto_preamp);
+            }
+            AudioCommand::SetPauseOnDeviceDisconnect(enabled) => {
+                self.pause_on_device_disconnect = enabled;
             }
         }
     }
@@ -202,6 +241,7 @@ impl EngineLoop {
     }
 
     fn start_connection(&mut self, url: String, pause_after_connect: bool) {
+        self.needs_reconnect_on_resume = false;
         self.pause_after_connect = pause_after_connect;
         let generation = self.supervisor.next_generation();
         self.transition_to(EngineState::Connecting {
@@ -254,6 +294,12 @@ impl EngineLoop {
                 source,
                 format,
             } => {
+                if !matches!(
+                    self.state,
+                    EngineState::Connecting { .. } | EngineState::Buffering { .. }
+                ) {
+                    return;
+                }
                 let url = self.current_url().unwrap_or_default().to_string();
                 let description = format.describe();
                 match self.output.attach(source) {
@@ -288,6 +334,7 @@ impl EngineLoop {
                 reason: EndReason::Eof,
                 ..
             } => {
+                self.supervisor.abandon();
                 self.pause_after_connect = false;
                 self.output.stop();
                 self.transition_to(EngineState::Idle);
@@ -297,6 +344,7 @@ impl EngineLoop {
                 reason: EndReason::Network | EndReason::Decode,
                 ..
             } => {
+                self.supervisor.abandon();
                 self.pause_after_connect = false;
                 let error = EngineError::Connect("Connection lost".to_string());
                 let status = error.to_status_string();
@@ -322,9 +370,48 @@ impl EngineLoop {
                 current_volume: self.volume.current_volume(),
             });
         }
+
+        self.check_playback_stall(std::time::Instant::now());
+    }
+
+    fn reset_stall_watchdog(&mut self, now: std::time::Instant) {
+        self.last_heartbeat_value = self
+            .options
+            .playback_heartbeat
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.last_heartbeat_at = now;
+    }
+
+    fn check_playback_stall(&mut self, now: std::time::Instant) {
+        if !matches!(self.state, EngineState::Playing { .. }) {
+            return;
+        }
+        let current = self
+            .options
+            .playback_heartbeat
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if current != self.last_heartbeat_value {
+            self.last_heartbeat_value = current;
+            self.last_heartbeat_at = now;
+            self.output.reset_recovery_retries();
+            return;
+        }
+        if now.saturating_duration_since(self.last_heartbeat_at) >= self.stall_timeout {
+            self.reset_stall_watchdog(now);
+            self.recover_stalled_output();
+        }
     }
 
     fn transition_to(&mut self, next: EngineState) {
+        if matches!(
+            next,
+            EngineState::Idle | EngineState::Connecting { .. } | EngineState::Failed { .. }
+        ) {
+            self.options.level.reset_gain();
+        }
+        if matches!(next, EngineState::Playing { .. }) {
+            self.reset_stall_watchdog(std::time::Instant::now());
+        }
         self.state = next;
     }
 
@@ -374,6 +461,7 @@ impl EngineLoop {
             }
         }
 
+        self.supervisor.abandon();
         self.pause_after_connect = false;
         let final_error = if error.is_recoverable_output()
             && self.output.recovery_retries() >= self.recovery_config.max_attempts
@@ -393,7 +481,7 @@ impl EngineLoop {
         self.emit(AudioStatus::Error(status));
     }
 
-    fn try_recover_output(&mut self) {
+    fn recover_stalled_output(&mut self) {
         let resume = device_switch_resume(&self.state);
         let (url, paused) = match resume {
             DeviceSwitchResume::None => (None, false),
@@ -405,6 +493,30 @@ impl EngineLoop {
             url,
             paused,
         );
+    }
+
+    fn try_recover_output(&mut self) {
+        let resume = device_switch_resume(&self.state);
+        if self.pause_on_device_disconnect {
+            if let DeviceSwitchResume::Playing(url) = resume {
+                self.supervisor.abandon();
+                self.output.stop();
+                self.pause_after_connect = false;
+                self.needs_reconnect_on_resume = true;
+                let generation = match self.state {
+                    EngineState::Playing { generation, .. }
+                    | EngineState::Connecting { generation, .. }
+                    | EngineState::Buffering { generation, .. }
+                    | EngineState::Paused { generation, .. }
+                    | EngineState::Recovering { generation, .. } => generation,
+                    _ => 0,
+                };
+                self.transition_to(EngineState::Paused { generation, url });
+                self.emit(AudioStatus::DeviceDisconnected);
+                return;
+            }
+        }
+        self.recover_stalled_output();
     }
 }
 
@@ -567,6 +679,19 @@ mod tests {
     }
 
     #[test]
+    fn equalizer_setting_reaches_the_shared_control_and_clamps_out_of_range() {
+        let (mut engine, _) = make_engine();
+        engine.handle_command(AudioCommand::SetEqualizer {
+            enabled: true,
+            gains_db: [-99, -12, 0, 12, 99],
+            auto_preamp: false,
+        });
+        assert!(engine.options.eq.enabled());
+        assert_eq!(engine.options.eq.gains(), [-12, -12, 0, 12, 12]);
+        assert!(!engine.options.eq.auto_preamp());
+    }
+
+    #[test]
     fn loudness_setting_reaches_the_shared_control() {
         let (mut engine, _) = make_engine();
         assert!(engine.options.level.enabled());
@@ -579,5 +704,135 @@ mod tests {
 
         assert!(!level.enabled());
         assert_eq!(level.target_lufs(), -23.0);
+    }
+
+    #[test]
+    fn stopping_or_switching_stations_resets_reported_loudness_gain() {
+        let (mut engine, _) = make_engine();
+        // Simulate a gain that was reported during playback.
+        engine.options.level.set(true, -16.0);
+        engine.transition_to(EngineState::Playing {
+            generation: 1,
+            url: "http://a".to_string(),
+        });
+        // Transitioning to Idle or Connecting must clear the reported gain.
+        engine.transition_to(EngineState::Idle);
+        assert_eq!(engine.options.level.gain_db(), 0.0);
+
+        engine.handle_command(AudioCommand::Play("http://b".to_string()));
+        assert_eq!(engine.options.level.gain_db(), 0.0);
+    }
+
+    #[test]
+    fn stall_watchdog_does_not_trigger_while_paused_or_advancing() {
+        let (mut engine, status_rx) = make_engine();
+        engine.stall_timeout = Duration::from_secs(5);
+        engine.recovery_config.max_attempts = 0;
+
+        let t0 = std::time::Instant::now();
+        engine.transition_to(EngineState::Playing {
+            generation: 1,
+            url: "http://radio".to_string(),
+        });
+        engine.last_heartbeat_at = t0;
+
+        // Advancing heartbeat resets the stall timer
+        engine
+            .options
+            .playback_heartbeat
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        engine.check_playback_stall(t0 + Duration::from_secs(10));
+        assert!(matches!(engine.state, EngineState::Playing { .. }));
+        assert!(drain(&status_rx).is_empty());
+
+        // Paused state never triggers stall recovery
+        engine.transition_to(EngineState::Paused {
+            generation: 1,
+            url: "http://radio".to_string(),
+        });
+        engine.last_heartbeat_at = t0;
+        engine.check_playback_stall(t0 + Duration::from_secs(60));
+        assert!(matches!(engine.state, EngineState::Paused { .. }));
+        assert!(drain(&status_rx).is_empty());
+    }
+
+    #[test]
+    fn output_lost_pauses_when_pause_on_device_disconnect_enabled() {
+        let (status_tx, status_rx) = mpsc::channel();
+        let buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let mut engine = EngineLoop::new(
+            status_tx,
+            buffer,
+            DeviceRecoveryConfig {
+                max_attempts: 1,
+                delay_ms: 0,
+            },
+        );
+        engine.pause_on_device_disconnect = true;
+        engine.state = EngineState::Playing {
+            generation: 7,
+            url: "http://radio.example/stream".to_string(),
+        };
+
+        engine.handle_event(EngineEvent::OutputLost);
+
+        assert!(matches!(
+            engine.state,
+            EngineState::Paused { generation: 7, .. }
+        ));
+        assert!(matches!(
+            status_rx.try_recv(),
+            Ok(AudioStatus::DeviceDisconnected)
+        ));
+    }
+
+    #[test]
+    fn stall_watchdog_triggers_recovery_when_playing_freezes() {
+        let (mut engine, status_rx) = make_engine();
+        engine.stall_timeout = Duration::from_secs(5);
+        // Zero recovery retries so try_recover_output transitions deterministically to Failed without opening audio hardware
+        engine.recovery_config.max_attempts = 0;
+
+        let t0 = std::time::Instant::now();
+        engine.transition_to(EngineState::Playing {
+            generation: 1,
+            url: "http://stalled-radio".to_string(),
+        });
+        engine.last_heartbeat_at = t0;
+
+        engine.check_playback_stall(t0 + Duration::from_secs(6));
+        assert!(matches!(engine.state, EngineState::Failed { .. }));
+        let statuses = drain(&status_rx);
+        assert!(statuses.iter().any(
+            |s| matches!(s, AudioStatus::Error(msg) if msg.contains("device recovery exhausted"))
+        ));
+    }
+
+    #[test]
+    fn resume_after_device_disconnect_reopens_device_instead_of_noop_resume() {
+        let (mut engine, status_rx) = make_engine();
+        engine.pause_on_device_disconnect = true;
+        engine.recovery_config.max_attempts = 0;
+        engine.transition_to(EngineState::Playing {
+            generation: 9,
+            url: "http://radio.example/live.mp3".to_string(),
+        });
+        let _ = drain(&status_rx);
+
+        engine.handle_event(EngineEvent::OutputLost);
+        assert!(engine.needs_reconnect_on_resume);
+        assert!(matches!(
+            engine.state,
+            EngineState::Paused { generation: 9, .. }
+        ));
+        assert!(matches!(
+            status_rx.try_recv(),
+            Ok(AudioStatus::DeviceDisconnected)
+        ));
+
+        // Resuming must clear needs_reconnect_on_resume and attempt output recovery
+        engine.handle_command(AudioCommand::Resume);
+        assert!(!engine.needs_reconnect_on_resume);
+        assert!(matches!(engine.state, EngineState::Failed { .. }));
     }
 }

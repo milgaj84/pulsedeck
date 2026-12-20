@@ -24,6 +24,7 @@ pub enum RemoteCommand {
     Previous,
     /// Volume in percent, 0 to 100.
     SetVolume(u8),
+    Quit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,8 +42,78 @@ pub struct NowPlaying {
     pub station: Option<String>,
     /// The song, when the station reports one.
     pub title: Option<String>,
+    /// Optional HTTPS artwork URL (station favicon) for desktop media widgets.
+    pub art_url: Option<String>,
     /// Volume in percent; 0 while muted.
     pub volume: u8,
+}
+
+const MAX_ART_URL_LEN: usize = 512;
+
+/// Only expose clean, public `https://` artwork URLs to desktop media widgets.
+/// Rejects embedded credentials, localhost, and private/loopback/link-local hosts.
+pub(crate) fn validated_https_art_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_ART_URL_LEN
+        || !trimmed.starts_with("https://")
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host_str = parsed.host_str()?.trim_matches(['[', ']']);
+    if host_str.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = host_str.parse::<std::net::IpAddr>() {
+        let v4_disallowed = |v4: std::net::Ipv4Addr| {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || is_cgnat
+        };
+        let disallowed = match ip {
+            std::net::IpAddr::V4(v4) => v4_disallowed(v4),
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    v4_disallowed(mapped)
+                } else {
+                    let is_unique_local = (v6.segments()[0] & 0xfe00) == 0xfc00;
+                    let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6.is_multicast()
+                        || is_unique_local
+                        || is_link_local
+                }
+            }
+        };
+        if disallowed {
+            return None;
+        }
+    } else {
+        let lower = host_str.trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty()
+            || lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal")
+        {
+            return None;
+        }
+    }
+    Some(trimmed.to_string())
 }
 
 /// A way for the desktop to control the app.
@@ -108,6 +179,14 @@ impl App {
         let now = self.now_playing_snapshot();
         if self.remote_published.as_ref() != Some(&now) {
             self.remote.publish(&now);
+            #[cfg(not(test))]
+            {
+                let status = self.runtime_status_snapshot();
+                let _ = crate::status_file::write_status_file(
+                    &crate::status_file::default_status_path(),
+                    &status,
+                );
+            }
             self.remote_published = Some(now);
         }
     }
@@ -122,7 +201,7 @@ impl App {
                 }
             }
             RemoteCommand::Pause => {
-                if state == Playing {
+                if matches!(state, Playing | Connecting) {
                     self.toggle_pause();
                 }
             }
@@ -139,6 +218,10 @@ impl App {
                 self.playback.muted = false;
                 self.sync_volume();
                 self.mark_ui_state_dirty();
+            }
+            RemoteCommand::Quit => {
+                self.stop_audio_before_quit();
+                self.ui.should_quit = true;
             }
         }
     }
@@ -170,6 +253,30 @@ impl App {
         self.play_selected();
     }
 
+    /// Build a serializable playback snapshot for Waybar / Polybar / tmux status consumers.
+    pub fn runtime_status_snapshot(&self) -> crate::status_file::RuntimeStatus {
+        let now = self.now_playing_snapshot();
+        let state = match now.status {
+            RemoteStatus::Playing => "playing",
+            RemoteStatus::Paused => "paused",
+            RemoteStatus::Stopped => "stopped",
+        };
+        let station_url = if now.status == RemoteStatus::Stopped {
+            None
+        } else {
+            self.playback.view.playing_url.clone()
+        };
+        crate::status_file::RuntimeStatus {
+            state: state.to_string(),
+            station: now.station,
+            station_url,
+            title: now.title,
+            volume: self.playback.volume,
+            muted: self.playback.muted,
+            pid: std::process::id(),
+        }
+    }
+
     pub(super) fn now_playing_snapshot(&self) -> NowPlaying {
         let view = &self.playback.view;
         let status = match &view.state {
@@ -180,21 +287,24 @@ impl App {
                 RemoteStatus::Stopped
             }
         };
-        let (station, title) = if status == RemoteStatus::Stopped {
-            (None, None)
+        let (station, title, art_url) = if status == RemoteStatus::Stopped {
+            (None, None, None)
         } else {
+            let active = self.now_playing();
             (
-                self.now_playing().map(|station| station.name.clone()),
+                active.map(|station| station.name.clone()),
                 view.current_track
                     .as_ref()
                     .map(|title| title.trim().to_string())
                     .filter(|title| !title.is_empty()),
+                active.and_then(|station| validated_https_art_url(&station.favicon)),
             )
         };
         NowPlaying {
             status,
             station,
             title,
+            art_url,
             volume: if self.playback.muted {
                 0
             } else {
@@ -299,11 +409,17 @@ mod tests {
     }
 
     #[test]
-    fn pause_only_acts_on_a_playing_stream() {
+    fn pause_only_acts_on_a_playing_or_connecting_stream() {
         let (mut app, remote) = app_with_remote();
         send(&mut app, &remote, RemoteCommand::Pause);
         assert_eq!(app.playback.view.state, PlaybackState::Stopped);
         assert!(app.playback.view.playing_url.is_none());
+
+        app.ui.nav.selected = 0;
+        app.play_selected();
+        assert_eq!(app.playback.view.state, PlaybackState::Connecting);
+        send(&mut app, &remote, RemoteCommand::Pause);
+        assert!(app.playback.view.intentional_stop);
     }
 
     #[test]
@@ -458,6 +574,83 @@ mod tests {
         let published = remote.published.lock().unwrap();
         assert_eq!(published.len(), 3);
         assert_eq!(published[2].title.as_deref(), Some("Song"));
+    }
+
+    #[test]
+    fn art_url_validation_blocks_ipv4_mapped_ipv6_cgnat_and_ipv6_local_ranges() {
+        assert_eq!(
+            validated_https_art_url("https://[::ffff:127.0.0.1]/art.png"),
+            None
+        );
+        assert_eq!(
+            validated_https_art_url("https://[::ffff:10.0.0.1]/art.png"),
+            None
+        );
+        assert_eq!(
+            validated_https_art_url("https://[::ffff:169.254.169.254]/latest/meta-data"),
+            None
+        );
+        assert_eq!(validated_https_art_url("https://100.64.0.1/art.png"), None);
+        assert_eq!(validated_https_art_url("https://[fc00::1]/art.png"), None);
+        assert_eq!(validated_https_art_url("https://[fe80::1]/art.png"), None);
+        assert_eq!(
+            validated_https_art_url("https://93.184.216.34/logo.png"),
+            Some("https://93.184.216.34/logo.png".to_string())
+        );
+    }
+
+    #[test]
+    fn art_url_validation_blocks_private_hosts_credentials_and_oversized_urls() {
+        assert_eq!(
+            validated_https_art_url("https://cdn.radio.example/logo.png"),
+            Some("https://cdn.radio.example/logo.png".to_string())
+        );
+        assert_eq!(validated_https_art_url("https://localhost/logo.png"), None);
+        assert_eq!(validated_https_art_url("https://127.0.0.1/logo.png"), None);
+        assert_eq!(
+            validated_https_art_url("https://192.168.1.5/logo.png"),
+            None
+        );
+        assert_eq!(validated_https_art_url("https://10.0.0.1/logo.png"), None);
+        assert_eq!(validated_https_art_url("https://[::1]/logo.png"), None);
+        assert_eq!(validated_https_art_url("https://box.local/logo.png"), None);
+        assert_eq!(
+            validated_https_art_url("https://user:pass@cdn.radio.example/logo.png"),
+            None
+        );
+        let huge = format!("https://cdn.radio.example/{}", "a".repeat(600));
+        assert_eq!(validated_https_art_url(&huge), None);
+    }
+
+    #[test]
+    fn snapshot_exposes_only_valid_https_favicon_as_art_url() {
+        let (mut app, _) = app_with_remote();
+        app.library.stations[0].favicon = "https://cdn.example.com/logo.png".to_string();
+        playing_station(&mut app, 0);
+        assert_eq!(
+            app.now_playing_snapshot().art_url.as_deref(),
+            Some("https://cdn.example.com/logo.png")
+        );
+
+        app.library.stations[0].favicon = "http://insecure.example.com/logo.png".to_string();
+        assert_eq!(app.now_playing_snapshot().art_url, None);
+
+        app.library.stations[0].favicon = "https://bad url/logo.png".to_string();
+        assert_eq!(app.now_playing_snapshot().art_url, None);
+    }
+
+    #[test]
+    fn quit_remote_command_sets_should_quit_and_runtime_status_tracks_state() {
+        let (mut app, remote) = app_with_remote();
+        playing_station(&mut app, 0);
+        app.playback.view.current_track = Some("Artist - Track".to_string());
+        let snap = app.runtime_status_snapshot();
+        assert_eq!(snap.state, "playing");
+        assert_eq!(snap.station.as_deref(), Some("A"));
+        assert_eq!(snap.title.as_deref(), Some("Artist - Track"));
+
+        send(&mut app, &remote, RemoteCommand::Quit);
+        assert!(app.ui.should_quit);
     }
 
     #[test]

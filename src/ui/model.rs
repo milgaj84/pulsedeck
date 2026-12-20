@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use crate::app::breadcrumb::compute_breadcrumb;
 use crate::app::{
-    ActiveOverlay, App, CommandPaletteState, DisplayMode, InputMode, LayoutMode, Navigation,
-    NoticeState, Overlays, PaletteCommand, PlaybackDiagnostics, PlaybackState, PlaybackView,
-    SearchState, SettingRow, SleepTimer, VisualizerMode,
+    ActiveOverlay, App, CommandPaletteState, DisplayMode, EffectiveEq, InputMode, LayoutMode,
+    Navigation, NoticeState, Overlays, PlaybackDiagnostics, PlaybackState, PlaybackView,
+    SearchState, SettingRow, SleepTimer, StationEditorState, VisualizerMode,
 };
 use crate::config_toml::AppConfig;
 use crate::elapsed_format::format_elapsed;
@@ -22,7 +22,9 @@ pub struct UiModel<'a> {
     pub nav: &'a Navigation,
     pub search: &'a SearchState,
     pub command_palette: &'a CommandPaletteState,
-    pub command_palette_commands: Vec<PaletteCommand>,
+    pub command_palette_entries: Vec<crate::app::PaletteEntry>,
+    pub station_editor: &'a StationEditorState,
+    pub equalizer: EffectiveEq,
     pub player: &'a PlaybackView,
     pub volume: u8,
     pub muted: bool,
@@ -38,6 +40,7 @@ pub struct UiModel<'a> {
     pub samples: Vec<f32>,
     pub visualizer_mode: VisualizerMode,
     pub visualizer_peaks: &'a [f32],
+    pub visualizer_peak_holds: &'a [f32],
     pub library_filter_query: &'a str,
     pub library_filter_active: bool,
     pub number_jump_display: &'a str,
@@ -57,6 +60,7 @@ pub struct UiModel<'a> {
     pub settings_undo_available: [bool; SettingRow::COUNT],
     pub sort_mode: SortMode,
     pub breadcrumb: String,
+    pub reconnect_countdown: Option<String>,
     visible_stations: Vec<&'a Station>,
     now_playing: Option<&'a Station>,
 }
@@ -78,8 +82,8 @@ impl<'a> UiModel<'a> {
         self.visible_stations.len()
     }
 
-    pub fn command_palette_commands(&self) -> &[PaletteCommand] {
-        &self.command_palette_commands
+    pub fn command_palette_entries(&self) -> &[crate::app::PaletteEntry] {
+        &self.command_palette_entries
     }
 
     pub fn show_help(&self) -> bool {
@@ -123,7 +127,9 @@ impl<'a> From<&'a App> for UiModel<'a> {
             nav: &app.ui.nav,
             search: &app.search,
             command_palette: &app.ui.command_palette,
-            command_palette_commands: app.command_palette_commands(),
+            command_palette_entries: app.command_palette_entries(),
+            station_editor: &app.ui.station_editor,
+            equalizer: app.effective_equalizer(),
             player: &app.playback.view,
             volume: app.playback.volume,
             muted: app.playback.muted,
@@ -139,6 +145,7 @@ impl<'a> From<&'a App> for UiModel<'a> {
             samples,
             visualizer_mode: app.ui.visualizer_mode,
             visualizer_peaks: &app.ui.visualizer_peaks,
+            visualizer_peak_holds: &app.ui.visualizer_peak_holds,
             library_filter_query: &app.library_filter_query,
             library_filter_active: app.ui.input_mode == InputMode::LibraryFilter,
             number_jump_display: app.number_jump.display(),
@@ -150,7 +157,12 @@ impl<'a> From<&'a App> for UiModel<'a> {
             loudness_label: loudness_label(
                 app.config.audio.loudness_normalization,
                 app.config.audio.loudness_target_lufs,
-                app.playback.audio.loudness_gain_db(),
+                matches!(
+                    app.playback.view.state,
+                    PlaybackState::Playing | PlaybackState::Paused
+                )
+                .then(|| app.playback.audio.loudness_gain_db())
+                .flatten(),
             ),
             discover_results: &app.discover_results,
             discover_cursor: app.discover_cursor,
@@ -171,6 +183,7 @@ impl<'a> From<&'a App> for UiModel<'a> {
                     .map(|s| s.as_str()),
                 app.search.results.len(),
             ),
+            reconnect_countdown: app.reconnect_countdown_label(std::time::Instant::now()),
             visible_stations: app.visible_stations(),
             now_playing: app.now_playing(),
         }
@@ -437,5 +450,16 @@ mod tests {
             loudness_label(true, -23, Some(-7.0)),
             "On, -23 LUFS, -7.0 dB"
         );
+    }
+
+    #[test]
+    fn ui_model_omits_loudness_gain_when_not_playing() {
+        let mut app = App::new(Library::in_memory(vec![]));
+        app.config.audio.loudness_normalization = true;
+        app.config.audio.loudness_target_lufs = -16;
+        app.playback.view.state = PlaybackState::Stopped;
+
+        let model = UiModel::from(&app);
+        assert_eq!(model.loudness_label, "On, -16 LUFS");
     }
 }

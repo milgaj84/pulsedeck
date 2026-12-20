@@ -72,3 +72,21 @@ impl BrailleCanvas {
         lines
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn braille_canvas_sets_dots_and_ignores_out_of_bounds() {
+        let mut canvas = BrailleCanvas::new(2, 2);
+        canvas.set_pixel(0, 0);
+        canvas.set_pixel(1, 3);
+        canvas.set_pixel(99, 99);
+
+        let lines = canvas.to_lines(Style::default(), Style::default());
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].to_string().contains('\u{2881}'));
+        assert!(lines[1].to_string().contains('⠤'));
+    }
+}

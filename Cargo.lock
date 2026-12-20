@@ -2330,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "pulsedeck"
-version = "1.4.0"
+version = "1.7.2"
 dependencies = [
  "aes",
  "anyhow",

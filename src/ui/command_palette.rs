@@ -1,4 +1,4 @@
-use crate::app::command_label;
+use crate::app::PaletteEntry;
 use crate::ui::model::UiModel;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
@@ -55,7 +55,7 @@ fn render_input(frame: &mut Frame, area: Rect, query: &str) {
     let input = if query.is_empty() {
         Line::from(vec![
             Span::styled(": ", theme::cyan()),
-            Span::styled("type a command", theme::dim()),
+            Span::styled("type a command or station name", theme::dim()),
             Span::styled("█", Style::default().fg(theme::highlight())),
         ])
     } else {
@@ -69,32 +69,51 @@ fn render_input(frame: &mut Frame, area: Rect, query: &str) {
     frame.render_widget(Paragraph::new(vec![input]), area);
 }
 
+fn palette_window(total: usize, selected: usize, max_visible: usize) -> (usize, usize) {
+    if total == 0 || max_visible == 0 {
+        return (0, 0);
+    }
+    let clamped = selected.min(total - 1);
+    let start = if clamped >= max_visible {
+        clamped + 1 - max_visible
+    } else {
+        0
+    };
+    let end = (start + max_visible).min(total);
+    (start, end)
+}
+
 fn render_commands(frame: &mut Frame, area: Rect, app: &UiModel<'_>) {
-    let commands = app.command_palette_commands();
+    let entries = app.command_palette_entries();
     let selected = app
         .command_palette
         .selected
-        .min(commands.len().saturating_sub(1));
-    let visible = commands.iter().take(MAX_VISIBLE_COMMANDS);
+        .min(entries.len().saturating_sub(1));
+    let max_rows = usize::from(area.height).clamp(1, MAX_VISIBLE_COMMANDS);
+    let (start, end) = palette_window(entries.len(), selected, max_rows);
 
-    let items = if commands.is_empty() {
+    let items = if entries.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
-            "No matching commands",
+            "No matching commands or stations",
             theme::dim(),
         )))]
     } else {
-        visible
+        entries[start..end]
+            .iter()
             .enumerate()
-            .map(|(idx, command)| {
-                let marker = if idx == selected { "▸ " } else { "  " };
-                let style = if idx == selected {
+            .map(|(offset, entry)| {
+                let abs_idx = start + offset;
+                let marker = if abs_idx == selected { "▸ " } else { "  " };
+                let style = if abs_idx == selected {
                     theme::selected()
+                } else if matches!(entry, PaletteEntry::PlayStation { .. }) {
+                    theme::cyan()
                 } else {
                     theme::text()
                 };
                 ListItem::new(Line::from(vec![
                     Span::styled(marker, theme::cyan()),
-                    Span::styled(command_label(*command), style),
+                    Span::styled(entry.label(), style),
                 ]))
             })
             .collect()
@@ -102,8 +121,8 @@ fn render_commands(frame: &mut Frame, area: Rect, app: &UiModel<'_>) {
 
     let list = List::new(items).highlight_symbol("");
     let mut state = ListState::default();
-    if !commands.is_empty() {
-        state.select(Some(selected));
+    if !entries.is_empty() {
+        state.select(Some(selected.saturating_sub(start)));
     }
     frame.render_stateful_widget(list, area, &mut state);
 }
@@ -133,5 +152,15 @@ mod tests {
         assert!(command_palette_area_is_compact(Rect::new(0, 0, 40, 10)));
         assert!(command_palette_area_is_compact(Rect::new(0, 0, 60, 8)));
         assert!(!command_palette_area_is_compact(Rect::new(0, 0, 60, 10)));
+    }
+
+    #[test]
+    fn palette_window_scrolls_to_keep_selected_item_visible() {
+        assert_eq!(palette_window(5, 0, 7), (0, 5));
+        assert_eq!(palette_window(12, 0, 7), (0, 7));
+        assert_eq!(palette_window(12, 6, 7), (0, 7));
+        assert_eq!(palette_window(12, 7, 7), (1, 8));
+        assert_eq!(palette_window(12, 11, 7), (5, 12));
+        assert_eq!(palette_window(0, 0, 7), (0, 0));
     }
 }

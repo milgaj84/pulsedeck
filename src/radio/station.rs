@@ -25,6 +25,8 @@ pub struct Station {
     pub codec: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub homepage: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub favicon: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,6 +35,26 @@ pub struct Station {
     pub click_count: Option<u32>,
     #[serde(default, skip_serializing_if = "StationHealth::is_empty")]
     pub health: StationHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq_bands: Option<[i8; 5]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub play_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub listen_seconds: u64,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -85,11 +107,46 @@ impl Station {
             language: String::new(),
             codec: String::new(),
             homepage: String::new(),
+            favicon: String::new(),
             last_check_ok: None,
             votes: None,
             click_count: None,
             health: StationHealth::default(),
+            eq_preset: None,
+            eq_bands: None,
+            backup_urls: Vec::new(),
+            custom_tags: Vec::new(),
+            play_count: 0,
+            listen_seconds: 0,
         }
+    }
+
+    /// Primary stream URL followed by deduplicated, non-empty backup stream URLs.
+    pub fn stream_urls(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(1 + self.backup_urls.len());
+        let primary = self.url.trim();
+        if !primary.is_empty() {
+            out.push(primary);
+        }
+        for backup in &self.backup_urls {
+            let trimmed = backup.trim();
+            if !trimmed.is_empty()
+                && !out
+                    .iter()
+                    .any(|existing| station_url_matches(existing, trimmed))
+            {
+                out.push(trimmed);
+            }
+        }
+        out
+    }
+
+    /// Combined station tags (Radio Browser tags plus user-defined custom tags).
+    pub fn all_tags(&self) -> impl Iterator<Item = &str> {
+        self.tags
+            .iter()
+            .chain(self.custom_tags.iter())
+            .map(String::as_str)
     }
 
     pub fn identity(&self) -> StationIdentity {
@@ -115,6 +172,7 @@ impl Station {
         changed |= fill_string(&mut self.language, &incoming.language);
         changed |= fill_string(&mut self.codec, &incoming.codec);
         changed |= fill_string(&mut self.homepage, &incoming.homepage);
+        changed |= fill_string(&mut self.favicon, &incoming.favicon);
 
         if self.tags.is_empty() && !incoming.tags.is_empty() {
             self.tags = incoming.tags.clone();

@@ -301,6 +301,7 @@ impl<H: HlsHttp> Fetcher<H> {
         let mut segment_failures = 0u32;
         let mut last_failure: Option<SegmentError> = None;
         let mut delivered = false;
+        let mut stale_refreshes = 0u32;
         let mut keys = KeyCache::new();
         let mut inits = InitCache::new();
 
@@ -319,7 +320,7 @@ impl<H: HlsHttp> Fetcher<H> {
                 new.drain(..new.len() - self.cfg.start_segments);
             }
             if let (Some(last), Some(first_new)) = (last_seq, new.first()) {
-                if first_new.seq > last + 1 {
+                if first_new.seq > last.saturating_add(1) {
                     // Fell behind the live window: the audio is no longer contiguous.
                     extractor.reset();
                 }
@@ -390,6 +391,16 @@ impl<H: HlsHttp> Fetcher<H> {
                     }
                 }
                 return;
+            }
+
+            if got_new {
+                stale_refreshes = 0;
+            } else {
+                stale_refreshes = stale_refreshes.saturating_add(1);
+                if stale_refreshes >= 30 {
+                    self.fail("live HLS playlist stalled with no new segments".to_string());
+                    return;
+                }
             }
 
             let wait = if got_new {

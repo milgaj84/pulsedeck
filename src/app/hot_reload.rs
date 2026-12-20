@@ -39,10 +39,24 @@ impl App {
     /// Apply hot-reloadable config fields (ui, audio.default_volume, playback, discover).
     /// Does NOT apply keybindings (requires restart).
     pub(super) fn apply_hot_reload(&mut self, new_config: AppConfig, new_preserved: toml::Value) {
+        let media_controls_changed = self.config.ui.media_controls != new_config.ui.media_controls;
         self.config.ui = new_config.ui.clone();
         self.config.audio.default_volume = new_config.audio.default_volume;
         self.config.audio.loudness_normalization = new_config.audio.loudness_normalization;
+        self.config.audio.pause_on_device_disconnect = new_config.audio.pause_on_device_disconnect;
+        let _ = self
+            .playback
+            .audio
+            .send(crate::audio::AudioCommand::SetPauseOnDeviceDisconnect(
+                self.config.audio.pause_on_device_disconnect,
+            ));
         self.config.audio.loudness_target_lufs = new_config.audio.loudness_target_lufs;
+        self.config.audio.eq_enabled = new_config.audio.eq_enabled;
+        self.config.audio.eq_mode = new_config.audio.eq_mode.clone();
+        self.config.audio.eq_auto_preamp = new_config.audio.eq_auto_preamp;
+        self.config.audio.eq_preset = new_config.audio.eq_preset.clone();
+        self.config.audio.eq_bands = new_config.audio.eq_bands;
+        self.config.audio.eq_presets = new_config.audio.eq_presets.clone();
         self.config.playback = new_config.playback.clone();
         self.config.discover = new_config.discover.clone();
         self.config_preserved = new_preserved;
@@ -56,6 +70,11 @@ impl App {
         crate::ui::theme::set_active(theme);
         self.sync_stream_metadata();
         self.sync_loudness();
+        self.sync_equalizer();
+        if media_controls_changed {
+            self.remote = crate::app::remote::system_remote(new_config.ui.media_controls);
+            self.remote_published = None;
+        }
     }
 }
 
@@ -73,6 +92,33 @@ mod tests {
         app.check_config_reload(Instant::now());
 
         assert!(app.ui.notice.current.is_none());
+    }
+
+    #[test]
+    fn apply_hot_reload_updates_all_equalizer_fields() {
+        let mut app = App::from_parts(test_parts(Library::in_memory(vec![])));
+        let mut new_cfg = AppConfig::default();
+        new_cfg.audio.eq_enabled = true;
+        new_cfg.audio.eq_mode = "smart_auto".to_string();
+        new_cfg.audio.eq_auto_preamp = false;
+        new_cfg.audio.eq_preset = "My Studio".to_string();
+        new_cfg.audio.eq_bands = [2, 1, 0, -1, 3];
+        new_cfg
+            .audio
+            .eq_presets
+            .insert("My Studio".to_string(), [2, 1, 0, -1, 3]);
+
+        app.apply_hot_reload(new_cfg, toml::Value::Table(toml::map::Map::new()));
+
+        assert!(app.config.audio.eq_enabled);
+        assert_eq!(app.config.audio.eq_mode, "smart_auto");
+        assert!(!app.config.audio.eq_auto_preamp);
+        assert_eq!(app.config.audio.eq_preset, "My Studio");
+        assert_eq!(app.config.audio.eq_bands, [2, 1, 0, -1, 3]);
+        assert_eq!(
+            app.config.audio.eq_presets.get("My Studio"),
+            Some(&[2, 1, 0, -1, 3])
+        );
     }
 
     #[test]
@@ -361,5 +407,19 @@ mod hot_reload_proptests {
             );
             prop_assert_eq!(app.playback.reconnect.max(), max_attempts);
         }
+    }
+
+    #[test]
+    fn hot_reload_toggling_media_controls_resets_remote_state() {
+        let mut app = App::from_parts(test_parts(Library::in_memory(vec![])));
+        app.config.ui.media_controls = true;
+        app.remote_published = Some(crate::app::remote::NowPlaying::default());
+
+        let mut next = app.config.clone();
+        next.ui.media_controls = false;
+        app.apply_hot_reload(next, toml::Value::Table(Default::default()));
+
+        assert!(!app.config.ui.media_controls);
+        assert!(app.remote_published.is_none());
     }
 }

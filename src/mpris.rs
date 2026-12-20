@@ -86,6 +86,7 @@ async fn serve(
     player.connect_stop(send(RemoteCommand::Stop));
     player.connect_next(send(RemoteCommand::Next));
     player.connect_previous(send(RemoteCommand::Previous));
+    player.connect_quit(send(RemoteCommand::Quit));
     {
         let commands = commands.clone();
         player.connect_set_volume(move |_, volume| {
@@ -120,6 +121,7 @@ async fn serve(
 async fn build_player(bus_name: &str) -> mpris_server::zbus::Result<Player> {
     Player::builder(bus_name)
         .identity("PulseDeck")
+        .can_quit(true)
         .can_play(true)
         .can_pause(true)
         .can_go_next(true)
@@ -134,7 +136,7 @@ async fn build_player(bus_name: &str) -> mpris_server::zbus::Result<Player> {
 #[derive(Default)]
 struct Track {
     serial: u64,
-    last: Option<(Option<String>, Option<String>)>,
+    last: Option<(Option<String>, Option<String>, Option<String>)>,
 }
 
 async fn publish(
@@ -142,15 +144,30 @@ async fn publish(
     now: &NowPlaying,
     track: &mut Track,
 ) -> mpris_server::zbus::Result<()> {
-    let key = (now.station.clone(), now.title.clone());
-    if track.last.as_ref() != Some(&key) {
-        track.serial += 1;
-        track.last = Some(key);
+    let key = (now.station.clone(), now.title.clone(), now.art_url.clone());
+    let next_serial = if track.last.as_ref() != Some(&key) {
+        track.serial.saturating_add(1)
+    } else {
+        track.serial
+    };
+    let mut first_err = None;
+    match player.set_metadata(metadata_for(now, next_serial)).await {
+        Ok(()) => {
+            track.serial = next_serial;
+            track.last = Some(key);
+        }
+        Err(err) => first_err = Some(err),
     }
-    player.set_metadata(metadata_for(now, track.serial)).await?;
-    player.set_playback_status(status_for(now.status)).await?;
-    player.set_volume(f64::from(now.volume) / 100.0).await?;
-    Ok(())
+    if let Err(err) = player.set_playback_status(status_for(now.status)).await {
+        first_err.get_or_insert(err);
+    }
+    if let Err(err) = player.set_volume(f64::from(now.volume) / 100.0).await {
+        first_err.get_or_insert(err);
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn status_for(status: RemoteStatus) -> PlaybackStatus {
@@ -161,18 +178,49 @@ fn status_for(status: RemoteStatus) -> PlaybackStatus {
     }
 }
 
-/// A live stream has no length, album or position: the song (or, without one,
-/// the station) is the title and the station is the artist.
+/// Split a conventional `"Artist - Song"` or `"Artist – Song"` track string
+/// into `(artist, song)`. Avoids splitting when the left side is just the
+/// station name itself.
+fn split_artist_title<'a>(raw: &'a str, station: Option<&str>) -> Option<(&'a str, &'a str)> {
+    let (artist, song) = raw
+        .split_once(" - ")
+        .or_else(|| raw.split_once(" \u{2013} "))?;
+    let artist = artist.trim();
+    let song = song.trim();
+    if artist.is_empty() || song.is_empty() {
+        return None;
+    }
+    if let Some(st) = station {
+        if artist.eq_ignore_ascii_case(st.trim()) {
+            return None;
+        }
+    }
+    Some((artist, song))
+}
+
+/// A live stream has no length or position. When a track uses `"Artist - Song"`,
+/// the artist and song go into their own fields and the station becomes the
+/// album; otherwise the song (or station) is the title and the station is the
+/// artist.
 fn metadata_for(now: &NowPlaying, serial: u64) -> Metadata {
     if now.status == RemoteStatus::Stopped || (now.station.is_none() && now.title.is_none()) {
         return Metadata::builder().trackid(TrackId::NO_TRACK).build();
     }
     let trackid =
         TrackId::try_from(format!("/org/pulsedeck/track/{serial}")).unwrap_or(TrackId::NO_TRACK);
-    let builder = Metadata::builder().trackid(trackid);
+    let mut builder = Metadata::builder().trackid(trackid);
+    if let Some(art_url) = &now.art_url {
+        builder = builder.art_url(art_url.clone());
+    }
     match (&now.title, &now.station) {
-        (Some(title), Some(station)) => builder.title(title.clone()).artist([station.clone()]),
-        (Some(title), None) => builder.title(title.clone()),
+        (Some(title), Some(station)) => match split_artist_title(title, Some(station)) {
+            Some((artist, song)) => builder.title(song).artist([artist]).album(station.clone()),
+            None => builder.title(title.clone()).artist([station.clone()]),
+        },
+        (Some(title), None) => match split_artist_title(title, None) {
+            Some((artist, song)) => builder.title(song).artist([artist]),
+            None => builder.title(title.clone()),
+        },
         (None, Some(station)) => builder.title(station.clone()),
         (None, None) => builder,
     }
@@ -194,21 +242,77 @@ mod tests {
             status,
             station: Some(station.to_string()),
             title: title.map(str::to_string),
+            art_url: None,
             volume: 50,
         }
     }
 
     #[test]
-    fn a_song_is_the_title_and_the_station_the_artist() {
+    fn split_artist_title_handles_unicode_multiple_dashes_and_empty_sides() {
+        assert_eq!(
+            split_artist_title("Đorđe Balašević – Ne lomite mi bagrenje", Some("Radio NS")),
+            Some(("Đorđe Balašević", "Ne lomite mi bagrenje"))
+        );
+        assert_eq!(
+            split_artist_title("Artist - Song - Remix", Some("Radio X")),
+            Some(("Artist", "Song - Remix"))
+        );
+        assert_eq!(split_artist_title(" - Only Right", Some("Radio X")), None);
+        assert_eq!(split_artist_title("Only Left - ", Some("Radio X")), None);
+        assert_eq!(split_artist_title("   ", Some("Radio X")), None);
+    }
+
+    #[test]
+    fn en_dash_splits_artist_and_song_but_station_prefix_stays_title() {
+        let metadata = metadata_for(
+            &now(
+                RemoteStatus::Playing,
+                "KISS",
+                Some("Daft Punk \u{2013} Voyager"),
+            ),
+            11,
+        );
+        assert_eq!(metadata.title(), Some("Voyager"));
+        assert_eq!(metadata.artist(), Some(vec!["Daft Punk".to_string()]));
+        assert_eq!(metadata.album(), Some("KISS"));
+
+        let station_prefixed = metadata_for(
+            &now(
+                RemoteStatus::Playing,
+                "KISS",
+                Some("KISS - Live Morning Show"),
+            ),
+            12,
+        );
+        assert_eq!(station_prefixed.title(), Some("KISS - Live Morning Show"));
+        assert_eq!(station_prefixed.artist(), Some(vec!["KISS".to_string()]));
+        assert_eq!(station_prefixed.album(), None);
+    }
+
+    #[test]
+    fn artist_and_song_are_split_with_station_as_album() {
         let metadata = metadata_for(&now(RemoteStatus::Playing, "KISS", Some("A - B")), 3);
 
-        assert_eq!(metadata.title(), Some("A - B"));
-        assert_eq!(metadata.artist(), Some(vec!["KISS".to_string()]));
+        assert_eq!(metadata.title(), Some("B"));
+        assert_eq!(metadata.artist(), Some(vec!["A".to_string()]));
+        assert_eq!(metadata.album(), Some("KISS"));
         assert_eq!(
             metadata.trackid().map(|id| id.to_string()),
             Some("/org/pulsedeck/track/3".to_string())
         );
         assert_eq!(metadata.length(), None, "a live stream has no length");
+    }
+
+    #[test]
+    fn a_plain_title_keeps_the_station_as_artist() {
+        let metadata = metadata_for(
+            &now(RemoteStatus::Playing, "France Inter", Some("Le 7/10")),
+            4,
+        );
+
+        assert_eq!(metadata.title(), Some("Le 7/10"));
+        assert_eq!(metadata.artist(), Some(vec!["France Inter".to_string()]));
+        assert_eq!(metadata.album(), None);
     }
 
     #[test]
@@ -306,14 +410,12 @@ mod tests {
             root.get_property::<String>("Identity").unwrap(),
             "PulseDeck"
         );
-        assert!(!root.get_property::<bool>("CanQuit").unwrap());
+        assert!(root.get_property::<bool>("CanQuit").unwrap());
 
         // What the app publishes reaches the client.
-        remote.publish(&now(
-            RemoteStatus::Playing,
-            "KISS FM",
-            Some("Artist - Song"),
-        ));
+        let mut playing = now(RemoteStatus::Playing, "KISS FM", Some("Artist - Song"));
+        playing.art_url = Some("https://example.com/kiss.png".to_string());
+        remote.publish(&playing);
         eventually("the status", || {
             (player.get_property::<String>("PlaybackStatus").ok()? == "Playing").then_some(())
         });
@@ -321,10 +423,12 @@ mod tests {
         let text = |key: &str| -> String {
             String::try_from(metadata.get(key).expect(key).try_clone().unwrap()).unwrap()
         };
-        assert_eq!(text("xesam:title"), "Artist - Song");
+        assert_eq!(text("xesam:title"), "Song");
         let artists: Vec<String> =
             Vec::try_from(metadata["xesam:artist"].try_clone().unwrap()).unwrap();
-        assert_eq!(artists, vec!["KISS FM".to_string()]);
+        assert_eq!(artists, vec!["Artist".to_string()]);
+        assert_eq!(text("xesam:album"), "KISS FM");
+        assert_eq!(text("mpris:artUrl"), "https://example.com/kiss.png");
         assert!((player.get_property::<f64>("Volume").unwrap() - 0.5).abs() < 1e-9);
         assert!(player.get_property::<bool>("CanGoNext").unwrap());
         assert!(!player.get_property::<bool>("CanSeek").unwrap());
@@ -350,6 +454,10 @@ mod tests {
         player.set_property("Volume", 0.25_f64).unwrap();
         let received = eventually("the volume", || remote.poll().into_iter().next());
         assert_eq!(received, RemoteCommand::SetVolume(25));
+
+        root.call_method("Quit", &()).unwrap();
+        let quit = eventually("quit", || remote.poll().into_iter().next());
+        assert_eq!(quit, RemoteCommand::Quit);
     }
 
     #[test]

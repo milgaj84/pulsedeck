@@ -8,6 +8,8 @@ pub const SLEEP_STEP_MINUTES: u32 = 5;
 pub const SLEEP_MAX_MINUTES: u32 = 120;
 /// Quick-pick presets surfaced on the overlay number keys 1..=6.
 pub const SLEEP_PRESETS: [u32; 6] = [15, 30, 45, 60, 90, 120];
+/// Smooth fade-out window before the sleep timer stops playback.
+pub const SLEEP_FADE_OUT_WINDOW: Duration = Duration::from_secs(30);
 
 /// Sleep-timer state.
 ///
@@ -30,6 +32,11 @@ impl SleepTimer {
     /// Whether a countdown is currently armed.
     pub fn is_armed(&self) -> bool {
         self.minutes > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_deadline_for_test(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
     }
 
     pub fn is_waiting_for_playback(&self) -> bool {
@@ -110,6 +117,20 @@ impl SleepTimer {
             .or(self.remaining)
     }
 
+    /// Volume multiplier in `[0.0, 1.0]` for the final [`SLEEP_FADE_OUT_WINDOW`].
+    /// Returns `1.0` when the timer is off, paused, or more than 30s remain.
+    pub fn fade_factor(&self, now: Instant) -> f32 {
+        let Some(deadline) = self.deadline else {
+            return 1.0;
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining >= SLEEP_FADE_OUT_WINDOW {
+            1.0
+        } else {
+            (remaining.as_secs_f32() / SLEEP_FADE_OUT_WINDOW.as_secs_f32()).clamp(0.0, 1.0)
+        }
+    }
+
     fn set_minutes_for_playback(&mut self, minutes: u32, now: Instant, should_run: bool) {
         if should_run {
             self.set_minutes(minutes, now);
@@ -152,20 +173,24 @@ impl super::App {
                 self.playback
                     .sleep_timer
                     .increase(now, self.sleep_timer_should_run());
+                self.sync_sleep_fade(now);
                 self.announce_sleep_timer();
             }
             Action::SleepTimerDecrease => {
                 self.playback
                     .sleep_timer
                     .decrease(now, self.sleep_timer_should_run());
+                self.sync_sleep_fade(now);
                 self.announce_sleep_timer();
             }
             Action::SleepTimerPreset(minutes) => {
                 self.set_sleep_timer_minutes(minutes as u32, now);
+                self.sync_sleep_fade(now);
                 self.announce_sleep_timer();
             }
             Action::SleepTimerClear => {
                 self.playback.sleep_timer.clear();
+                self.sync_sleep_fade(now);
                 self.set_info_notice("Sleep timer off");
             }
             Action::ToggleSleepTimer => self.toggle_sleep_timer(),
@@ -200,9 +225,26 @@ impl super::App {
         }
 
         if self.playback.sleep_timer.expired(now) {
+            self.playback.sleep_fade_factor = 1.0;
             self.playback.view.intentional_stop = true;
             self.stop_playback();
             self.set_info_notice("Sleep timer ended playback");
+        } else {
+            self.sync_sleep_fade(now);
+        }
+    }
+
+    fn sync_sleep_fade(&mut self, now: Instant) {
+        let next_factor = if self.sleep_timer_should_run() {
+            self.playback.sleep_timer.fade_factor(now)
+        } else {
+            1.0
+        };
+        if (next_factor - self.playback.sleep_fade_factor).abs() > 0.005
+            || (next_factor == 1.0 && self.playback.sleep_fade_factor != 1.0)
+        {
+            self.playback.sleep_fade_factor = next_factor;
+            self.sync_volume();
         }
     }
 
@@ -226,6 +268,26 @@ impl super::App {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn fade_factor_ramps_smoothly_in_final_30s_and_is_one_otherwise() {
+        let mut timer = SleepTimer::default();
+        let start = Instant::now();
+        assert_eq!(timer.fade_factor(start), 1.0);
+
+        timer.set_minutes(5, start);
+        assert_eq!(timer.fade_factor(start), 1.0);
+        assert_eq!(timer.fade_factor(start + Duration::from_secs(269)), 1.0);
+
+        let mid = timer.fade_factor(start + Duration::from_secs(285));
+        assert!((mid - 0.5).abs() < 0.02, "expected ~0.5, got {mid}");
+
+        let end = timer.fade_factor(start + Duration::from_secs(300));
+        assert_eq!(end, 0.0);
+
+        timer.clear();
+        assert_eq!(timer.fade_factor(start + Duration::from_secs(295)), 1.0);
+    }
 
     #[test]
     fn increase_steps_then_wraps_to_off() {

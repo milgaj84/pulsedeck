@@ -34,6 +34,15 @@ pub(super) trait FrameBackend: Send {
     fn next_frame(&mut self, out: &mut Vec<f32>) -> Result<Option<SignalInfo>, String>;
 }
 
+/// Counts decoded audio frames so the engine watchdog can detect stalled playback.
+pub(super) struct HeartbeatProcessor(pub(super) std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl FrameProcessor for HeartbeatProcessor {
+    fn process(&mut self, _frame: &mut [f32], _info: SignalInfo) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Changes each decoded frame in place before it is played (loudness
 /// levelling, say). Runs once per frame, so it sees format changes as they happen.
 pub(super) trait FrameProcessor: Send {
@@ -46,7 +55,7 @@ pub(super) struct PcmSource<B: FrameBackend> {
     pos: usize,
     info: SignalInfo,
     failure: Option<FailureSink>,
-    processor: Option<Box<dyn FrameProcessor>>,
+    processors: Vec<Box<dyn FrameProcessor>>,
 }
 
 impl<B: FrameBackend> PcmSource<B> {
@@ -62,7 +71,7 @@ impl<B: FrameBackend> PcmSource<B> {
                 rate: 44_100,
             },
             failure: None,
-            processor: None,
+            processors: Vec::new(),
         };
         match source.refill() {
             Ok(true) => Ok(source),
@@ -79,23 +88,23 @@ impl<B: FrameBackend> PcmSource<B> {
         self
     }
 
-    /// Run every frame through `processor`, starting with the one already loaded.
-    /// A processor that panics is dropped and the audio plays on unchanged.
-    pub(super) fn with_processor(mut self, processor: Box<dyn FrameProcessor>) -> Self {
-        self.processor = Some(processor);
-        self.process_frame();
+    /// Append `processor` to run on every frame in order, starting with the one
+    /// already loaded. A processor that panics is dropped and the audio plays on.
+    pub(super) fn with_processor(mut self, mut processor: Box<dyn FrameProcessor>) -> Self {
+        let frame = &mut self.frame;
+        let info = self.info;
+        if panic_guard::run_quiet(|| processor.process(frame, info)).is_ok() {
+            self.processors.push(processor);
+        }
         self
     }
 
     fn process_frame(&mut self) {
-        let Some(processor) = self.processor.as_mut() else {
-            return;
-        };
         let frame = &mut self.frame;
         let info = self.info;
-        if panic_guard::run_quiet(|| processor.process(frame, info)).is_err() {
-            self.processor = None;
-        }
+        self.processors.retain_mut(|processor| {
+            panic_guard::run_quiet(|| processor.process(frame, info)).is_ok()
+        });
     }
 
     fn report(&mut self, error: EngineError) {
@@ -107,6 +116,8 @@ impl<B: FrameBackend> PcmSource<B> {
     /// Load the next non-empty frame. `Ok(false)` means the stream is over (the
     /// frame buffer is then empty); a backend error or panic ends it too.
     fn refill(&mut self) -> Result<bool, String> {
+        const MAX_CONSECUTIVE_EMPTY_FRAMES: u32 = 64;
+        let mut empty_frames = 0u32;
         loop {
             self.frame.clear();
             self.pos = 0;
@@ -114,11 +125,26 @@ impl<B: FrameBackend> PcmSource<B> {
             let frame = &mut self.frame;
             match panic_guard::run_quiet(|| backend.next_frame(frame)) {
                 Ok(Ok(Some(info))) if !self.frame.is_empty() => {
+                    if info.channels == 0 || info.rate == 0 {
+                        let message = "decoder reported invalid audio format (0 channels or 0 Hz)"
+                            .to_string();
+                        self.report(EngineError::Decode(message.clone()));
+                        return Err(message);
+                    }
                     self.info = info;
                     self.process_frame();
                     return Ok(true);
                 }
-                Ok(Ok(Some(_))) => continue,
+                Ok(Ok(Some(_))) => {
+                    empty_frames += 1;
+                    if empty_frames >= MAX_CONSECUTIVE_EMPTY_FRAMES {
+                        let message =
+                            "decoder produced too many consecutive empty frames".to_string();
+                        self.report(EngineError::Decode(message.clone()));
+                        return Err(message);
+                    }
+                    continue;
+                }
                 Ok(Ok(None)) => {
                     self.frame.clear();
                     return Ok(false);
@@ -384,5 +410,53 @@ mod tests {
 
         assert_eq!(source.collect::<Vec<_>>(), vec![0.1, 0.2, 0.3]);
         assert!(!panic_guard::quiet_panics_on_this_thread());
+    }
+
+    #[test]
+    fn consecutive_empty_frames_fail_cleanly_instead_of_looping_forever() {
+        struct EmptyForever;
+        impl FrameBackend for EmptyForever {
+            fn next_frame(&mut self, _out: &mut Vec<f32>) -> Result<Option<SignalInfo>, String> {
+                Ok(Some(SignalInfo {
+                    channels: 2,
+                    rate: 44_100,
+                }))
+            }
+        }
+
+        let err = PcmSource::new(EmptyForever)
+            .err()
+            .expect("endless empty frames must return an error");
+        assert!(err.contains("empty frames"));
+    }
+
+    #[test]
+    fn heartbeat_processor_increments_on_every_decoded_frame() {
+        struct TwoFrames(usize);
+        impl FrameBackend for TwoFrames {
+            fn next_frame(&mut self, out: &mut Vec<f32>) -> Result<Option<SignalInfo>, String> {
+                if self.0 == 0 {
+                    return Ok(None);
+                }
+                self.0 -= 1;
+                out.extend_from_slice(&[0.1, -0.1]);
+                Ok(Some(SignalInfo {
+                    channels: 2,
+                    rate: 44_100,
+                }))
+            }
+        }
+
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let source = PcmSource::new(TwoFrames(2))
+            .unwrap()
+            .with_processor(Box::new(HeartbeatProcessor(std::sync::Arc::clone(
+                &counter,
+            ))));
+        // Initial frame already processed
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let samples: Vec<f32> = source.collect();
+        assert_eq!(samples.len(), 4);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 }

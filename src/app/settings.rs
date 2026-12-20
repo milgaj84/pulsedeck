@@ -72,6 +72,9 @@ impl App {
             SettingRow::OutputDevice => Some(SettingSnapshot::OptionalString(
                 self.config.audio.output_device.clone(),
             )),
+            SettingRow::PauseOnDeviceDisconnect => Some(SettingSnapshot::Bool(
+                self.config.audio.pause_on_device_disconnect,
+            )),
             SettingRow::Theme => Some(SettingSnapshot::String(self.config.ui.theme.clone())),
             SettingRow::StreamMetadata => Some(SettingSnapshot::Bool(
                 self.config.ui.stream_metadata_enabled,
@@ -85,6 +88,10 @@ impl App {
             SettingRow::LoudnessTarget => Some(SettingSnapshot::Int(i32::from(
                 self.config.audio.loudness_target_lufs,
             ))),
+            SettingRow::EqMode => Some(SettingSnapshot::String(self.config.audio.eq_mode.clone())),
+            SettingRow::EqAutoPreamp => {
+                Some(SettingSnapshot::Bool(self.config.audio.eq_auto_preamp))
+            }
         }
     }
 
@@ -120,6 +127,10 @@ impl App {
                     crate::audio::output_device_display_name(value.as_deref());
                 self.sync_output_device();
             }
+            (SettingRow::PauseOnDeviceDisconnect, SettingSnapshot::Bool(value)) => {
+                self.config.audio.pause_on_device_disconnect = value;
+                self.sync_pause_on_device_disconnect();
+            }
             (SettingRow::Theme, SettingSnapshot::String(value)) => {
                 self.config.ui.theme = value.clone();
                 let theme = ThemeName::from_key(&value);
@@ -140,6 +151,14 @@ impl App {
             (SettingRow::LoudnessTarget, SettingSnapshot::Int(value)) => {
                 self.config.audio.loudness_target_lufs = value.clamp(-30, -10) as i8;
                 self.sync_loudness();
+            }
+            (SettingRow::EqMode, SettingSnapshot::String(value)) => {
+                self.config.audio.eq_mode = value;
+                self.sync_equalizer();
+            }
+            (SettingRow::EqAutoPreamp, SettingSnapshot::Bool(value)) => {
+                self.config.audio.eq_auto_preamp = value;
+                self.sync_equalizer();
             }
             _ => {}
         }
@@ -162,6 +181,9 @@ impl App {
                 true
             }
             Some(SettingRow::OutputDevice) => self.apply_output_device_setting(forward),
+            Some(SettingRow::PauseOnDeviceDisconnect) => {
+                self.apply_pause_on_device_disconnect_setting()
+            }
             Some(SettingRow::Theme) => self.apply_theme_setting(forward),
             Some(SettingRow::StreamMetadata) => self.apply_stream_metadata_setting(),
             Some(SettingRow::SaveHistory) => {
@@ -171,8 +193,21 @@ impl App {
             }
             Some(SettingRow::LoudnessNormalization) => self.apply_loudness_setting(),
             Some(SettingRow::LoudnessTarget) => self.apply_loudness_target_setting(forward),
+            Some(SettingRow::EqMode) => self.apply_eq_mode_setting(forward),
+            Some(SettingRow::EqAutoPreamp) => self.apply_eq_auto_preamp_setting(),
             None => false,
         }
+    }
+
+    fn apply_pause_on_device_disconnect_setting(&mut self) -> bool {
+        let value = !self.config.audio.pause_on_device_disconnect;
+        self.config.audio.pause_on_device_disconnect = value;
+        self.sync_pause_on_device_disconnect();
+        self.set_info_notice(format!(
+            "Pause on device unplug: {}",
+            if value { "on" } else { "off" }
+        ));
+        true
     }
 
     fn apply_output_device_setting(&mut self, forward: bool) -> bool {
@@ -217,6 +252,30 @@ impl App {
         self.sync_loudness();
         self.set_info_notice(format!(
             "Loudness normalisation: {}",
+            if value { "on" } else { "off" }
+        ));
+        true
+    }
+
+    fn apply_eq_mode_setting(&mut self, forward: bool) -> bool {
+        let current = self.eq_mode();
+        let next = if forward {
+            current.cycle_next()
+        } else {
+            current.cycle_prev()
+        };
+        self.config.audio.eq_mode = next.key().to_string();
+        self.sync_equalizer();
+        self.set_info_notice(format!("EQ mode: {}", next.label()));
+        true
+    }
+
+    fn apply_eq_auto_preamp_setting(&mut self) -> bool {
+        let value = !self.config.audio.eq_auto_preamp;
+        self.config.audio.eq_auto_preamp = value;
+        self.sync_equalizer();
+        self.set_info_notice(format!(
+            "EQ Auto-Preamp: {}",
             if value { "on" } else { "off" }
         ));
         true
@@ -280,6 +339,14 @@ impl App {
             .audio
             .send(crate::audio::AudioCommand::SetStreamMetadata(
                 self.config.ui.stream_metadata_enabled,
+            ))
+    }
+
+    pub(super) fn sync_pause_on_device_disconnect(&self) -> bool {
+        self.playback
+            .audio
+            .send(crate::audio::AudioCommand::SetPauseOnDeviceDisconnect(
+                self.config.audio.pause_on_device_disconnect,
             ))
     }
 }
@@ -748,5 +815,19 @@ mod tests {
             contents.contains("notifications_enabled = true"),
             "Config should contain the restored setting after undo, got:\n{contents}"
         );
+    }
+
+    #[test]
+    fn settings_toggle_and_undo_pause_on_device_disconnect() {
+        let mut app = App::new(Library::in_memory(vec![]));
+        app.ui.overlays.active = ActiveOverlay::Settings;
+        app.ui.overlays.selected_setting_idx = SettingRow::PauseOnDeviceDisconnect.index();
+        assert!(app.config.audio.pause_on_device_disconnect);
+
+        app.handle_settings_action(Action::TogglePause);
+        assert!(!app.config.audio.pause_on_device_disconnect);
+
+        app.handle_settings_action(Action::UndoSetting);
+        assert!(app.config.audio.pause_on_device_disconnect);
     }
 }

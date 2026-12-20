@@ -50,6 +50,7 @@ pub struct PlaybackDiagnostics {
     pub metadata_enabled: bool,
     pub reconnect_attempts: u8,
     pub reconnect_limit: u8,
+    pub auto_recoveries: u32,
     pub buffer_percent: u8,
     pub buffer_seconds: u32,
     pub last_event: Option<String>,
@@ -108,23 +109,29 @@ pub enum SettingRow {
     Notifications,
     AutoplayLast,
     OutputDevice,
+    PauseOnDeviceDisconnect,
     Theme,
     StreamMetadata,
     SaveHistory,
     LoudnessNormalization,
     LoudnessTarget,
+    EqMode,
+    EqAutoPreamp,
 }
 
 impl SettingRow {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Notifications,
         Self::AutoplayLast,
         Self::OutputDevice,
+        Self::PauseOnDeviceDisconnect,
         Self::Theme,
         Self::StreamMetadata,
         Self::SaveHistory,
         Self::LoudnessNormalization,
         Self::LoudnessTarget,
+        Self::EqMode,
+        Self::EqAutoPreamp,
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -138,11 +145,14 @@ impl SettingRow {
             Self::Notifications => 0,
             Self::AutoplayLast => 1,
             Self::OutputDevice => 2,
-            Self::Theme => 3,
-            Self::StreamMetadata => 4,
-            Self::SaveHistory => 5,
-            Self::LoudnessNormalization => 6,
-            Self::LoudnessTarget => 7,
+            Self::PauseOnDeviceDisconnect => 3,
+            Self::Theme => 4,
+            Self::StreamMetadata => 5,
+            Self::SaveHistory => 6,
+            Self::LoudnessNormalization => 7,
+            Self::LoudnessTarget => 8,
+            Self::EqMode => 9,
+            Self::EqAutoPreamp => 10,
         }
     }
 }

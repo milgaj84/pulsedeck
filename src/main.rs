@@ -33,7 +33,9 @@ mod playlist_export;
 mod radio;
 mod recent_ring;
 mod recommend;
+pub mod saved_tracks;
 pub mod search_history;
+pub mod status_file;
 
 mod runtime;
 mod text;
@@ -55,6 +57,8 @@ struct TerminalRestoreGuard;
 
 impl Drop for TerminalRestoreGuard {
     fn drop(&mut self) {
+        status_file::remove_status_file(&status_file::default_status_path());
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
         ratatui::restore();
     }
 }
@@ -89,6 +93,7 @@ async fn main() -> Result<()> {
     let mut app = App::new(library);
 
     let mut terminal = ratatui::init();
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
     let _terminal_restore = TerminalRestoreGuard;
     let mut driver = runtime::AppDriver::new(radio::RadioBrowserApi);
 
@@ -127,8 +132,9 @@ async fn main() -> Result<()> {
 
         terminal.draw(|frame| ui::draw(frame, &app))?;
 
+        let poll_timeout = app.recommended_poll_interval(TICK_RATE);
         if let Some(action) = event::poll_action_with_registry(
-            TICK_RATE,
+            poll_timeout,
             app.input_mode(),
             app.display_mode(),
             &app.keybinding_registry,

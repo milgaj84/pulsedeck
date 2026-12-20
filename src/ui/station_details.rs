@@ -124,10 +124,12 @@ fn station_detail_sections(app: &UiModel<'_>) -> Vec<DetailSection> {
             title_prefix: None,
             rows: {
                 let codec_label = codec_detail(station);
+                let eq_label = station_eq_detail(station, app);
                 vec![
                     detail_data("Stream", station.url.as_str()),
                     detail_data("Codec", codec_label.as_str()),
                     detail_data("Bitrate", bitrate_label(station.bitrate).as_str()),
+                    detail_data("Equalizer", eq_label.as_str()),
                     detail_data("Now playing", now_playing),
                 ]
             },
@@ -138,6 +140,26 @@ fn station_detail_sections(app: &UiModel<'_>) -> Vec<DetailSection> {
             rows: vec![
                 detail_data("Genre", fallback(station.genre.as_str(), "Other")),
                 detail_data("Tags", metadata_list(&station.tags, "N/A").as_str()),
+                detail_data(
+                    "Groups",
+                    metadata_list(&station.custom_tags, "None").as_str(),
+                ),
+                detail_data(
+                    "Backup URLs",
+                    &if station.backup_urls.is_empty() {
+                        "None".to_string()
+                    } else {
+                        format!("{} configured", station.backup_urls.len())
+                    },
+                ),
+                detail_data(
+                    "Plays",
+                    &format!(
+                        "{} ({}m listened)",
+                        station.play_count,
+                        station.listen_seconds / 60
+                    ),
+                ),
                 detail_data("Country", fallback(station.country.as_str(), "??")),
                 detail_data("Country ID", fallback(station.country_code.as_str(), "N/A")),
                 detail_data("Language", fallback(station.language.as_str(), "N/A")),
@@ -210,6 +232,28 @@ fn section_title_line(section: &DetailSection) -> Line<'static> {
             Span::styled(section.title, theme::title()),
         ]),
         None => Line::from(Span::styled(section.title, theme::title())),
+    }
+}
+
+fn station_eq_detail(station: &crate::radio::Station, app: &UiModel<'_>) -> String {
+    if let Some(preset_key) = station.eq_preset.as_deref() {
+        let label = crate::audio::EqPreset::from_key(preset_key)
+            .map(|p| p.label().to_string())
+            .unwrap_or_else(|| preset_key.to_string());
+        return format!("{label} (Per-Station)");
+    }
+    if station.eq_bands.is_some() {
+        return "Custom (Per-Station)".to_string();
+    }
+    if app.equalizer.mode == crate::audio::EqMode::SmartAuto {
+        let smart =
+            crate::audio::equalizer::smart_eq_preset_for_station(&station.genre, &station.tags);
+        return format!("Smart Auto ({})", smart.label());
+    }
+    if app.equalizer.enabled {
+        format!("{} (Global)", app.equalizer.preset_label)
+    } else {
+        "Global (Off)".to_string()
     }
 }
 
@@ -497,6 +541,19 @@ mod tests {
         let now = "1700000000";
         let prefix = health_dot_prefix_at(&station, now);
         assert!(prefix.is_none(), "dot should be absent when no health data");
+    }
+
+    #[test]
+    fn station_eq_detail_reflects_per_station_smart_auto_and_global() {
+        let mut s = station("Jazz FM", "http://jazz");
+        s.genre = "Jazz".to_string();
+        let mut app = test_app_with(s.clone());
+        app.config.audio.eq_mode = "smart_auto".to_string();
+        let model = UiModel::from(&app);
+        assert_eq!(station_eq_detail(&s, &model), "Smart Auto (Jazz)");
+
+        s.eq_preset = Some("warm".to_string());
+        assert_eq!(station_eq_detail(&s, &model), "Warm (Per-Station)");
     }
 
     #[test]

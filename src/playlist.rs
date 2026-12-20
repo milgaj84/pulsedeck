@@ -1,11 +1,15 @@
 use crate::radio::Station;
 
+fn sanitize_m3u_line(value: &str) -> String {
+    value.replace(['\r', '\n'], " ").trim().to_string()
+}
+
 pub fn to_m3u(stations: &[Station]) -> String {
     let mut out = String::from("#EXTM3U\n");
     for s in stations {
-        out.push_str(&format!("#EXTINF:-1,{}\n", s.name));
-        out.push_str(&format!("#EXTGENRE:{}\n", s.genre));
-        out.push_str(&format!("{}\n", s.url));
+        out.push_str(&format!("#EXTINF:-1,{}\n", sanitize_m3u_line(&s.name)));
+        out.push_str(&format!("#EXTGENRE:{}\n", sanitize_m3u_line(&s.genre)));
+        out.push_str(&format!("{}\n", sanitize_m3u_line(&s.url)));
     }
     out
 }
@@ -14,6 +18,7 @@ pub fn from_m3u(text: &str) -> Vec<Station> {
     let mut stations = Vec::new();
     let mut name = String::new();
     let mut genre = String::new();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines().map(str::trim) {
         if let Some(rest) = line.strip_prefix("#EXTINF:") {
             name = rest
@@ -25,6 +30,17 @@ pub fn from_m3u(text: &str) -> Vec<Station> {
         } else if let Some(rest) = line.strip_prefix("#EXTGENRE:") {
             genre = rest.trim().to_string();
         } else if !line.is_empty() && !line.starts_with('#') {
+            let is_http = line
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                || line
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+            if !is_http {
+                name.clear();
+                genre.clear();
+                continue;
+            }
             stations.push(Station::basic(
                 if name.is_empty() {
                     line.to_string()
@@ -98,6 +114,22 @@ mod tests {
     }
 
     #[test]
+    fn from_m3u_handles_utf8_bom_crlf_and_orphan_comments() {
+        let m3u = "\u{feff}#EXTM3U\r\n#EXTINF:-1,Radio Beograd 202\r\n#EXTGENRE:Rock\r\nhttps://stream.example.rs/202.mp3\r\n#EXTINF:-1,Orphan Comment Without URL\r\n";
+        let stations = from_m3u(m3u);
+        assert_eq!(stations.len(), 1);
+        assert_eq!(stations[0].name, "Radio Beograd 202");
+        assert_eq!(stations[0].genre, "Rock");
+        assert_eq!(stations[0].url, "https://stream.example.rs/202.mp3");
+    }
+
+    #[test]
+    fn from_json_rejects_corrupt_payload_cleanly() {
+        assert!(from_json("{not valid json").is_err());
+        assert!(from_json("123").is_err());
+    }
+
+    #[test]
     fn test_m3u_from_bare_urls() {
         let text = "http://a\nhttp://b\n";
         let parsed = from_m3u(text);
@@ -114,6 +146,29 @@ mod tests {
         assert_eq!(format_for_path("foo.m3u"), PlaylistFormat::M3u);
         assert_eq!(format_for_path("foo.txt"), PlaylistFormat::M3u);
         assert_eq!(format_for_path("foo"), PlaylistFormat::M3u);
+    }
+
+    #[test]
+    fn test_json_roundtrip_preserves_eq_tags_and_favicon() {
+        let mut s = Station::basic(
+            "Jazz FM",
+            "https://jazz.example/live.mp3",
+            "Jazz",
+            "UK",
+            192,
+        );
+        s.tags = vec!["jazz".to_string(), "smooth".to_string()];
+        s.favicon = "https://jazz.example/icon.png".to_string();
+        s.eq_preset = Some("warm".to_string());
+        s.eq_bands = Some([3, 2, 0, -1, -2]);
+
+        let json = to_json(&[s.clone()]).unwrap();
+        let parsed = from_json(&json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].tags, s.tags);
+        assert_eq!(parsed[0].favicon, s.favicon);
+        assert_eq!(parsed[0].eq_preset, s.eq_preset);
+        assert_eq!(parsed[0].eq_bands, s.eq_bands);
     }
 
     #[test]
@@ -145,11 +200,11 @@ mod property_tests {
     /// - Genres: non-empty, no newlines, no leading/trailing whitespace (trim-stable)
     fn arb_station() -> impl Strategy<Value = Station> {
         (
-            "[^\n]{1,200}",                          // name: non-empty, no newlines
-            "[a-zA-Z0-9_./:~@!$&*+,;=%\\-]{1,2000}", // url: safe ASCII, no whitespace, no '#'
-            "[^\n]{1,100}",                          // genre: non-empty, no newlines
-            "[A-Z]{0,2}",                            // country: 0-2 uppercase ASCII chars
-            0u32..=1024u32,                          // bitrate
+            "[^\r\n]{1,200}",                                // name: non-empty, no CR/LF
+            "https?://[a-zA-Z0-9_./:~@!$&*+,;=%\\-]{1,200}", // url: valid http(s) URL
+            "[^\r\n]{1,100}",                                // genre: non-empty, no CR/LF
+            "[A-Z]{0,2}",                                    // country: 0-2 uppercase ASCII chars
+            0u32..=1024u32,                                  // bitrate
         )
             .prop_map(|(name, url, genre, country, bitrate)| {
                 // Trim name/genre to ensure round-trip stability (from_m3u trims parsed values)
@@ -199,6 +254,14 @@ mod property_tests {
         ///
         /// **Validates: Requirements 7.2**
         #[test]
+        fn from_m3u_never_panics_on_arbitrary_text(raw in ".*") {
+            let parsed = from_m3u(&raw);
+            for s in parsed {
+                prop_assert!(!s.url.is_empty());
+            }
+        }
+
+        #[test]
         fn m3u_round_trip(stations in proptest::collection::vec(arb_station(), 0..=50)) {
             let m3u = to_m3u(&stations);
             let parsed = from_m3u(&m3u);
@@ -242,5 +305,24 @@ mod property_tests {
             let result: Result<serde_json::Value, _> = serde_json::from_str(&json);
             prop_assert!(result.is_ok(), "to_json produced invalid JSON: {:?}", result.err());
         }
+    }
+
+    #[test]
+    fn to_m3u_sanitizes_newlines_and_from_m3u_rejects_non_http_schemes() {
+        let st = Station::basic(
+            "Evil\n#EXTINF:-1,Injected",
+            "https://good.example/live.mp3",
+            "Jazz\r\nFake",
+            "US",
+            128,
+        );
+        let m3u = to_m3u(&[st]);
+        assert!(!m3u.contains("Evil\n#EXTINF"));
+        assert_eq!(from_m3u(&m3u).len(), 1);
+
+        let mixed = "#EXTM3U\n#EXTINF:-1,Bad\nfile:///etc/passwd\n#EXTINF:-1,Js\njavascript:alert(1)\n#EXTINF:-1,Good\nhttps://ok.example/stream\n";
+        let imported = from_m3u(mixed);
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].url, "https://ok.example/stream");
     }
 }

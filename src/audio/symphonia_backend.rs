@@ -21,7 +21,7 @@ use super::pcm_source::{FrameBackend, SignalInfo};
 /// (as Q7.8, the format of the `OpusHead` field).
 const MAX_OPUS_GAIN_Q78: i16 = 24 * 256;
 /// Consecutive undecodable packets tolerated before giving up on the stream.
-const MAX_DECODE_ERRORS: u32 = 3;
+const MAX_DECODE_ERRORS: u32 = 16;
 
 pub(super) struct SymphoniaBackend {
     format: Box<dyn FormatReader>,
@@ -146,6 +146,11 @@ impl FrameBackend for SymphoniaBackend {
                     self.rebuild()?;
                     continue;
                 }
+                Err(Error::IoError(ref io_err))
+                    if io_err.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    continue;
+                }
                 // End of stream, or a read error the stream cannot recover from.
                 Err(_) => return Ok(None),
             };
@@ -166,10 +171,13 @@ impl FrameBackend for SymphoniaBackend {
                     samples.copy_interleaved_ref(decoded);
                     let start = out.len();
                     out.extend_from_slice(samples.samples());
-                    if self.gain != 1.0 {
-                        for sample in &mut out[start..] {
-                            *sample *= self.gain;
-                        }
+                    for sample in &mut out[start..] {
+                        let scaled = if self.gain != 1.0 {
+                            *sample * self.gain
+                        } else {
+                            *sample
+                        };
+                        *sample = if scaled.is_finite() { scaled } else { 0.0 };
                     }
                     return Ok(Some(SignalInfo {
                         channels: spec.channels.count() as u16,

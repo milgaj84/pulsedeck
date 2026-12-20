@@ -9,8 +9,8 @@ impl App {
             return;
         }
 
-        // Discover overlay intercepts navigation when visible.
-        if !self.discover_results.is_empty() {
+        // Discover overlay intercepts navigation only when no modal overlay is active.
+        if self.ui.overlays.active == ActiveOverlay::None && !self.discover_results.is_empty() {
             if let Some(discover_action) = self.remap_discover_action(&action) {
                 self.update_inner(discover_action);
                 return;
@@ -30,6 +30,14 @@ impl App {
             }
             ActiveOverlay::SleepTimer => {
                 self.handle_sleep_timer_action(action);
+                return;
+            }
+            ActiveOverlay::Equalizer => {
+                self.handle_equalizer_action(action);
+                return;
+            }
+            ActiveOverlay::StationEditor => {
+                self.handle_station_editor_action(action);
                 return;
             }
             ActiveOverlay::Keybindings => {
@@ -122,12 +130,52 @@ impl App {
             // it's a no-op here in normal mode.
             Action::UndoSetting => {}
             Action::ToggleSleepTimer => self.toggle_sleep_timer(),
+            Action::ToggleEqualizer => self.toggle_equalizer(),
+            Action::OpenAddStation => self.open_add_station(),
+            Action::OpenEditStation => self.open_edit_station(),
             Action::ShowKeybindings => self.show_keybindings(),
             Action::SleepTimerIncrease
             | Action::SleepTimerDecrease
             | Action::SleepTimerPreset(_)
-            | Action::SleepTimerClear => {}
+            | Action::SleepTimerClear
+            | Action::EqPrevBand
+            | Action::EqNextBand
+            | Action::EqBandUp
+            | Action::EqBandDown
+            | Action::EqCyclePreset
+            | Action::EqCyclePresetPrev
+            | Action::EqClearStationProfile
+            | Action::EqStartSavePreset
+            | Action::EqSaveInput(_)
+            | Action::EqSaveBackspace
+            | Action::EqSaveConfirm
+            | Action::EqSaveCancel
+            | Action::EqDeletePreset
+            | Action::StationEditorClose
+            | Action::StationEditorSubmit
+            | Action::StationEditorNextField
+            | Action::StationEditorPrevField
+            | Action::StationEditorInput(_)
+            | Action::StationEditorBackspace
+            | Action::StationEditorCursorLeft
+            | Action::StationEditorCursorRight
+            | Action::StationEditorCursorHome
+            | Action::StationEditorCursorEnd
+            | Action::StationEditorClearField
+            | Action::StationEditorDeleteWord
+            | Action::StationEditorPaste(_)
+            | Action::StationEditorTestUrl => {}
+            Action::EqToggleEnabled
+            | Action::EqCycleMode
+            | Action::EqToggleAutoPreamp
+            | Action::EqResetFlat => self.handle_equalizer_action(action),
+            Action::PasteText(text) => self.handle_paste_text(&text),
+            Action::ClearInput => self.handle_clear_input(),
             Action::ExportLibrary => self.export_library(),
+            Action::BookmarkCurrentTrack => self.bookmark_current_track(),
+            Action::CopyCurrentTrack => self.copy_current_track_to_clipboard(),
+            Action::CopyStationUrl => self.copy_station_url_to_clipboard(),
+            Action::CheckLibraryHealth => self.run_library_health_check(),
 
             Action::Discover => self.handle_discover(),
             Action::DiscoverNext => self.discover_next(),
@@ -142,6 +190,55 @@ impl App {
         }
     }
 
+    fn handle_clear_input(&mut self) {
+        match self.ui.input_mode {
+            InputMode::Search => self.search_clear(),
+            InputMode::LibraryFilter => self.library_filter_clear(),
+            InputMode::CommandPalette => self.command_palette_clear(),
+            InputMode::EqualizerSave => {
+                if let Some(buf) = self.ui.overlays.eq_save_name.as_mut() {
+                    buf.clear();
+                }
+            }
+            InputMode::StationEditor => {
+                self.handle_station_editor_action(Action::StationEditorClearField)
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_paste_text(&mut self, text: &str) {
+        let sanitized: String = text
+            .chars()
+            .map(|c| {
+                if c == '\r' || c == '\n' || c == '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .filter(|c| !c.is_control())
+            .take(256)
+            .collect();
+        let trimmed = sanitized.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match self.ui.input_mode {
+            InputMode::Search => {
+                for c in trimmed.chars() {
+                    self.search_input(c);
+                }
+            }
+            InputMode::LibraryFilter => {
+                for c in trimmed.chars() {
+                    self.library_filter_input(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn tick(&mut self) {
         let now = std::time::Instant::now();
         let delta = now.duration_since(self.ui.last_tick_instant);
@@ -149,6 +246,7 @@ impl App {
 
         self.ui.tick_count += 1;
         self.playback.elapsed_timer.tick(delta);
+        self.accumulate_listening_time(delta);
         self.ui.volume_flash_remaining = self.ui.volume_flash_remaining.saturating_sub(delta);
         self.tick_notice();
         self.poll_audio_status();
@@ -168,6 +266,7 @@ impl App {
 
         // Flush any pending persistence before exiting so the last change
         // (e.g. a just-toggled setting) is never lost on quit.
+        self.flush_listening_time();
         self.force_flush_persistence();
         self.stop_audio_before_quit();
         self.ui.should_quit = true;
@@ -176,6 +275,7 @@ impl App {
     /// Force an immediate, clean shutdown regardless of overlay state.
     /// Used by the SIGINT/SIGTERM path: flush persistence, stop audio, and quit.
     pub(crate) fn shutdown(&mut self) {
+        self.flush_listening_time();
         self.force_flush_persistence();
         self.stop_audio_before_quit();
         self.ui.should_quit = true;
@@ -364,6 +464,41 @@ mod tests {
     }
 
     // ---- Tick action always runs ------------------------------------------
+
+    #[test]
+    fn paste_text_works_in_search_and_library_filter_and_strips_newlines() {
+        let mut app = App::new(Library::in_memory(vec![Station::basic(
+            "Ambient One",
+            "http://a",
+            "Ambient",
+            "US",
+            128,
+        )]));
+        app.update(Action::EnterSearch);
+        app.update(Action::PasteText("tag:ambient\nradio\t".to_string()));
+        assert_eq!(app.search.query, "tag:ambient radio");
+
+        app.update(Action::ExitSearch);
+        app.update(Action::EnterLibraryFilter);
+        app.update(Action::PasteText("ambient\r\n".to_string()));
+        assert_eq!(app.library_filter_query, "ambient");
+    }
+
+    #[test]
+    fn normal_mode_eq_quick_actions_toggle_and_cycle() {
+        let mut app = App::new(Library::in_memory(vec![]));
+        assert!(!app.config.audio.eq_enabled);
+        app.update(Action::EqToggleEnabled);
+        assert!(app.config.audio.eq_enabled);
+
+        assert_eq!(app.config.audio.eq_mode, "global");
+        app.update(Action::EqCycleMode);
+        assert_eq!(app.config.audio.eq_mode, "per_station");
+
+        assert!(app.config.audio.eq_auto_preamp);
+        app.update(Action::EqToggleAutoPreamp);
+        assert!(!app.config.audio.eq_auto_preamp);
+    }
 
     #[test]
     fn tick_increments_tick_count() {

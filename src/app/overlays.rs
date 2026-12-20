@@ -12,12 +12,16 @@ pub enum ActiveOverlay {
     Settings,
     PlaybackDoctor,
     SleepTimer,
+    Equalizer,
+    StationEditor,
     Keybindings,
 }
 
 pub struct Overlays {
     pub active: ActiveOverlay,
     pub selected_setting_idx: usize,
+    pub selected_eq_band: usize,
+    pub eq_save_name: Option<String>,
     pub keybindings_scroll: usize,
 }
 
@@ -26,6 +30,8 @@ impl Default for Overlays {
         Self {
             active: ActiveOverlay::None,
             selected_setting_idx: 0,
+            selected_eq_band: 0,
+            eq_save_name: None,
             keybindings_scroll: 0,
         }
     }
@@ -40,10 +46,21 @@ impl App {
         };
 
         self.ui.overlays.active = next;
-        if next == ActiveOverlay::SleepTimer {
-            self.ui.input_mode = InputMode::SleepTimer;
-        } else if self.ui.input_mode == InputMode::SleepTimer {
-            self.ui.input_mode = InputMode::Normal;
+        match next {
+            ActiveOverlay::SleepTimer => self.ui.input_mode = InputMode::SleepTimer,
+            ActiveOverlay::Equalizer => self.ui.input_mode = InputMode::Equalizer,
+            ActiveOverlay::StationEditor => self.ui.input_mode = InputMode::StationEditor,
+            _ if matches!(
+                self.ui.input_mode,
+                InputMode::SleepTimer
+                    | InputMode::Equalizer
+                    | InputMode::EqualizerSave
+                    | InputMode::StationEditor
+            ) =>
+            {
+                self.ui.input_mode = InputMode::Normal;
+            }
+            _ => {}
         }
     }
 
@@ -74,8 +91,15 @@ impl App {
             if self.ui.overlays.active == ActiveOverlay::Settings {
                 self.settings_undo.clear();
             }
+            self.ui.overlays.eq_save_name = None;
             self.ui.overlays.active = ActiveOverlay::None;
-            if self.ui.input_mode == InputMode::SleepTimer {
+            if matches!(
+                self.ui.input_mode,
+                InputMode::SleepTimer
+                    | InputMode::Equalizer
+                    | InputMode::EqualizerSave
+                    | InputMode::StationEditor
+            ) {
                 self.ui.input_mode = InputMode::Normal;
             }
             true
@@ -88,6 +112,15 @@ impl App {
 
     pub(super) fn toggle_sleep_timer_overlay(&mut self) {
         self.set_overlay(ActiveOverlay::SleepTimer);
+    }
+
+    pub(super) fn toggle_equalizer_overlay(&mut self) {
+        self.set_overlay(ActiveOverlay::Equalizer);
+    }
+
+    pub(super) fn open_station_editor_overlay(&mut self) {
+        self.ui.overlays.active = ActiveOverlay::StationEditor;
+        self.ui.input_mode = InputMode::StationEditor;
     }
 
     pub(super) fn show_keybindings(&mut self) {

@@ -12,4 +12,10 @@ pub enum InputMode {
     /// In-library substring filter mode; the user types to filter their library
     /// stations by name, genre, or tag.
     LibraryFilter,
+    /// Modal 5-band graphic equalizer overlay; keys route through an isolated table.
+    Equalizer,
+    /// Inline custom EQ preset name prompt inside the equalizer overlay.
+    EqualizerSave,
+    /// Modal add/edit station form; keys route through an isolated text-entry table.
+    StationEditor,
 }

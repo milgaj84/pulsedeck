@@ -123,10 +123,38 @@ fn sort_by_name(stations: &mut [&Station]) {
 
 fn sort_by_click_count(stations: &mut [&Station]) {
     stations.sort_by(|a, b| {
-        let count_b = b.click_count.unwrap_or(0);
-        let count_a = a.click_count.unwrap_or(0);
-        count_b.cmp(&count_a)
+        (b.play_count, b.listen_seconds, b.click_count.unwrap_or(0)).cmp(&(
+            a.play_count,
+            a.listen_seconds,
+            a.click_count.unwrap_or(0),
+        ))
     });
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn most_played_prioritizes_local_play_count_and_listen_seconds() {
+        let mut s1 = Station::basic("Popular Global", "http://a", "Pop", "US", 128);
+        s1.click_count = Some(9999);
+        let mut s2 = Station::basic("Personal Fav", "http://b", "Jazz", "US", 128);
+        s2.play_count = 5;
+        s2.listen_seconds = 600;
+        let mut s3 = Station::basic("Runner Up", "http://c", "Rock", "US", 128);
+        s3.play_count = 5;
+        s3.listen_seconds = 120;
+
+        let sorted = sort_library(
+            vec![&s1, &s3, &s2],
+            SortMode::MostPlayed,
+            &FavoritesSet::default(),
+        );
+        assert_eq!(sorted[0].name, "Personal Fav");
+        assert_eq!(sorted[1].name, "Runner Up");
+        assert_eq!(sorted[2].name, "Popular Global");
+    }
 }
 
 #[cfg(test)]

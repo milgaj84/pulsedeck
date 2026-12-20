@@ -4,6 +4,185 @@ All notable changes to the PulseDeck project will be documented in this file.
 
 ---
 
+## [1.7.2] - 2026-12-20
+
+### Fixed
+- **Crash-proofing playlist & HLS parsers (`src/audio/decode.rs`, `src/audio/hls.rs`, `src/audio/hls/playlist.rs`, `src/audio/hls/fetcher.rs`).** Replaced raw UTF-8 byte slicing (`trimmed[..7]`/`trimmed[..8]`) with char-boundary-safe prefix checks, switched HLS `idle_timeout` and `#EXT-X-MEDIA-SEQUENCE` arithmetic to saturating operations to prevent panics on hostile playlists, and capped consecutive stale HLS refreshes while abandoning workers on terminal `EngineLoop` transitions.
+- **Audio device recovery & decoder guards (`src/audio/engine_loop_v2.rs`, `src/audio/output_manager.rs`, `src/audio/pcm_source.rs`, `src/audio/stream_source.rs`).** Cleared `needs_reconnect_on_resume` on device switch, gated `EngineEvent::Connected` to `Connecting`/`Buffering`, deferred `recovery_retries` reset until playback heartbeat advances to prevent infinite flapping loops, rejected `0`-channel/`0`-Hz PCM frames, and poisoned `StreamSource` after partial ICY metadata read failures.
+- **Persistence & security hardening (`src/persistence.rs`, `src/saved_tracks.rs`, `src/status_file.rs`, `src/config_toml/io.rs`, `src/config_toml/parse.rs`, `src/config_toml/hot_reload.rs`, `src/app/persist.rs`, `src/favorites/library_impl.rs`).** Eliminated the missing-file window in `atomic_write`, stopped `saved_tracks.json` from silently wiping bookmarks on corrupt JSON (preserving `.corrupt-*` copies), added `.bak` recovery for `pulsedeck.toml`, suppressed self-triggered config hot-reloads, capped OSC 52 clipboard payloads to 32 KiB, isolated fallback status files per-UID while treating `pid: 0` as stale, warned on non-integer `reconnect_backoff_seconds` entries, and detected broken `library.json` symlinks.
+- **Network, playlist, CLI & MPRIS hardening (`src/radio/client.rs`, `src/radio/library_check.rs`, `src/playlist.rs`, `src/cli.rs`, `src/cli/doctor.rs`, `src/mpris.rs`).** Capped Radio Browser JSON responses at 4 MiB and blocked HTTPS downgrade redirects, blocked loopback/private/link-local hosts in `library_check`, sanitized newlines on M3U export and required `http(s)://` on M3U import, switched `pulsedeck check` to `Library::load_existing()` and `pulsedeck export` to atomic writes, wired `[keybindings].path` and `pause_on_device_disconnect` into CLI/`doctor`, and deferred MPRIS track serial updates until D-Bus metadata calls succeed.
+- **TUI state machine & Unicode width fixes (`src/app/library_filter.rs`, `src/ui/mini.rs`, `src/app/discover.rs`, `src/app/search.rs`, `src/ui/controls.rs`, `src/app/update.rs`).** Scoped `LibraryFilter` counts/bounds to the active genre and re-selected the playing station on confirm, switched mini-player truncation from UTF-8 byte lengths to character counts for Serbian/Cyrillic/emoji titles, fixed the unreachable `Discover fetch failed` error notice, triggered search refresh on history cycling (`↑`/`↓`), clamped `volume_bar_empty` against underflow, and stopped Discover from intercepting keys while modal overlays are open.
+
+---
+
+## [1.7.1] - 2026-12-20
+
+### Fixed
+- **Audio device unplug resume & startup sync (`src/audio/engine_loop_v2.rs`, `src/app/startup.rs`, `src/app/settings.rs`).** Resuming playback after `DeviceDisconnected` now reopens the audio output device and reconnects the stream instead of issuing a no-op `resume()` on a stopped sink; `audio.pause_on_device_disconnect` is now synced to the audio engine at startup and exposed in the Settings overlay with full undo support.
+- **Backup stream mirror metadata & reconnect handling (`src/app/audio_status.rs`, `src/app/playback.rs`).** ICY `TrackChanged` events arriving from a station's `backup_urls` mirror are now accepted instead of discarded as stale, reconnects target the active stream mirror while keeping failure tracking keyed to the primary URL, and `retry_stream` / `stop_playback` reset the backup index and sleep fade factor cleanly.
+- **Non-blocking library health check & captive portal sniffing (`src/runtime.rs`, `src/app/playback.rs`, `src/radio/library_check.rs`).** Moved TUI library health checks off the UI thread onto a background worker so the interface stays responsive while scanning, added body sniffing for HTML captive portals served with non-HTML `Content-Type`, and blocked non-`http`/`https` redirect schemes.
+- **Stale status file PID cleanup & atomic temp isolation (`src/status_file.rs`, `src/saved_tracks.rs`, `src/cli.rs`).** `pulsedeck status` now verifies whether the recorded PID is still alive and auto-cleans stale status files left by crashed processes; atomic writes now use PID-scoped temp filenames.
+- **Reliable listening-time persistence (`src/app/playback.rs`, `src/app/update.rs`).** Replaced fragile `% 30 == 0` modulo checks with a dedicated `unsaved_listen_seconds` accumulator and flushed pending listening time on station switch, stop, quit, and shutdown.
+- **Command Palette scrolling, Quick-Switcher filter clearing & UI hardening (`src/ui/command_palette.rs`, `src/app/command_palette.rs`, `src/ui/station_editor.rs`, `src/ui/sleep_timer.rs`, `src/ui/deck/meta.rs`).** Added a sliding viewport to the Command Palette so selections past 7 items scroll cleanly, auto-cleared active library filters when jumping to a hidden station via Quick-Switcher, expanded Station Editor popup height for 7 fields, added a fading-out indicator to the Sleep Timer overlay, and clamped `buffer_percent` in Signal Deck meta rendering to prevent subtraction overflow.
+
+### Added
+- **CLI `--dead-only` filter & keybinding registry parity (`src/cli.rs`, `src/keybindings/registry.rs`, `src/ui/help.rs`).** Added `pulsedeck check --dead-only`, registered `bookmark_current_track`, `copy_current_track`, `copy_station_url`, and `check_library_health` in `keybindings.json`, and documented `Ctrl+k` and `@group` in the Help overlay.
+- **Expanded unit & regression tests (+26 tests).** Added targeted tests covering device-disconnect resume, startup sync, backup mirror ICY metadata, non-blocking library health checks, stale PID status cleanup, HTML captive portal sniffing, Command Palette scrolling and Quick-Switcher filter clearing, Station Editor validation, `enrich_matching_station` preservation, MPRIS `Quit` over D-Bus, and previously untested UI modules (`header.rs`, `deck/meta.rs`, `visualizer/braille.rs`, `stations/truncation.rs`).
+
+---
+
+## [1.7.0] - 2026-12-20
+
+### Added
+- **Sleep Timer Smooth Fade-Out**: Smoothly ramps volume down over the final 30 seconds before stopping playback and restores the user's target volume on stop or timer clear.
+- **Per-Station Backup Stream Failover**: Added `backup_urls` to `Station` and Station Editor; when fast reconnect attempts exhaust on the primary URL, PulseDeck automatically fails over to configured backup mirrors.
+- **Audio Device Disconnect Protection**: Added hot-reloadable `audio.pause_on_device_disconnect` (default `true`) so losing an active output device (such as unplugged headphones) pauses playback instead of blasting audio through fallback speakers.
+- **Library Health Scanner (`pulsedeck check`)**: Concurrent dead-link and latency scanner available from both CLI (`pulsedeck check [--json]`) and the TUI Command Palette.
+- **Custom Station Groups & `@group` Filtering**: Added `custom_tags` (`Groups` field in Station Editor) with dedicated `@group` library filtering and full display in Station Details.
+- **Track Bookmarks & OSC 52 Clipboard**: Save liked tracks to `saved_tracks.json` and copy the current track title or station URL to the clipboard via OSC 52 (with tmux passthrough) from the Command Palette.
+- **Waybar / Polybar / tmux Status Integration**: Atomic runtime status JSON file (`pulsedeck-status.json`) and `pulsedeck status [--json|--format <tpl>]` CLI subcommand.
+- **MPRIS Quit Support**: Exposed `CanQuit` and `Quit` over D-Bus on Linux/BSD desktop media controllers.
+- **Fuzzy Quick-Switcher & Listening Statistics**: Command Palette (`:` or `Ctrl+k`) now fuzzy-matches and launches library stations directly; local `play_count` and `listen_seconds` now drive `Most Played` sorting and appear in Station Details and Playback Doctor.
+
+## [1.6.2] - 2026-12-20
+
+### Fixed
+- **Preserved tokenized and query-string URLs in `.m3u` playlists (`src/audio/decode.rs`).** Fixed playlist line parsing so stream URLs containing `=` query parameters (such as `?token=...&bitrate=192` or relative `mirror.mp3?key=1`) are no longer mistaken for `.pls` `Key=Value` metadata entries and dropped.
+- **Blocked ANSI OSC terminal-title injection in ICY metadata (`src/audio/metadata.rs`).** Extended escape-sequence stripping in `clean_title` to remove both CSI (`ESC [ ...`) and OSC (`ESC ] ... BEL` / `ESC \`) sequences from untrusted stream titles.
+
+### Added
+- **Expanded regression test suite across decode, metadata, volume, audio status, spectrum UI, and integration flows.** Added tests covering tokenized/relative `.m3u` resolution, empty `.pls` handling, BOM HTML detection, OSC title-injection stripping, apostrophes in `StreamTitle`, perceptual volume monotonicity, `auto_recoveries` tracking, floating peak-hold spectrum rendering at normal and degenerate terminal sizes, and visualizer AGC/peak-hold reset on station switch.
+
+---
+
+## [1.6.1] - 2026-12-20
+
+### Fixed
+- **True click-free resume fade-in (`src/audio/volume.rs`, `src/audio/engine_loop_v2.rs`).** Added `VolumeRamp::begin_fade_in_from_zero` and applied the initial muted ramp step before unpausing the sink so `AudioCommand::Resume` genuinely glides up from silence instead of resuming instantaneously at full steady-state volume.
+- **Control-character and ANSI-escape sanitization in ICY metadata (`src/audio/metadata.rs`).** Blocked C0/C1 control characters during numeric HTML entity decoding (`&#x1b;`, `&#0;`, `&#7;`) and stripped ANSI CSI escape sequences and stray control bytes in `clean_title` to protect the terminal UI, song history, and notifications from malformed stream metadata.
+- **Prevented empty search cache poisoning and tightened mirror connect timeout (`src/radio/client.rs`).** Stopped caching empty `[]` Radio Browser responses so degraded mirrors cannot mask valid searches for 90 seconds, and added a 3-second `connect_timeout` for faster failover off dead mirrors.
+- **Visualizer non-finite sample firewall and clean station-switch reset (`src/app/visualizer/mod.rs`, `src/app/playback.rs`).** Clamped and sanitized `NaN`/`Inf` samples before Hanning windowing/FFT so spectrum peaks and AGC can never be poisoned, and reset `visualizer_peak_holds` and `visualizer_agc_gain` whenever a new station starts playing.
+- **Expanded human-readable status bar error mapping (`src/ui/controls.rs`).** Added plain-language status messages for TLS/certificate failures, redirect loops/blocked redirects, connection resets/broken pipes, and HTTP `401`/`410`/`429`.
+
+---
+
+## [1.6.0] - 2026-12-20
+
+### Changed
+- **Perceptual (hi-fi) volume curve and click-free transitions (`src/audio/volume.rs`).** Mapped logical `0..100%` volume through a quadratic perceptual taper (`v^2`) for fine low-level listening control (10% = -40 dB, 50% = -12 dB, 100% = 0 dB) and smoothly glided steady-state volume changes so adjustments never click.
+- **Resilient ICY metadata decoding and cleanup (`src/audio/metadata.rs`, `src/audio/stream_source.rs`).** Replaced strict UTF-8 rejection with NUL trimming plus Windows-1252/ISO-8859-1 fallback so European and regional Shoutcast/Icecast stations display track titles reliably, and added HTML entity unescaping (`&amp;`, `&#39;`, `&quot;`, numeric entities) and whitespace normalization.
+- **Smart Radio Browser mirror selection and TTL search cache (`src/radio/client.rs`).** Remembers the last healthy mirror (sticky preference), places failed mirrors on a 45-second cooldown while keeping them as last-resort fallbacks, and caches recent search results in memory (90 s TTL, 64-entry cap) for instant repeat queries.
+- **Adaptive TUI render cadence (`src/main.rs`, `src/app/startup.rs`).** Maintains full frame rate during active playback, visualizer decay, and async lookups, while automatically relaxing to a 200 ms power-saving poll cadence when paused or stopped (waking immediately on any key, paste, or resize event).
+- **Studio visualizer polish and exact EQ auto-preamp readout (`src/app/visualizer/mod.rs`, `src/ui/deck/visualizer/spectrum.rs`, `src/ui/equalizer.rs`).** Added smooth adaptive auto-gain (AGC) and slowly drifting peak-hold caps (`▔`) to the spectrum analyzer, and displayed the exact auto-preamp headroom attenuation in dB (e.g. `On (-6 dB)`) in both the Equalizer overlay and Playback Doctor.
+- **Jittered auto-reconnect and richer Playback Doctor recovery telemetry (`src/app/reconnect.rs`, `src/app/audio_status.rs`, `src/app/types.rs`, `src/ui/playback_doctor.rs`).** Added bounded ±20% jitter to reconnect backoff and slow-poll intervals to avoid thundering-herd retries, tracked session `auto_recoveries`, and surfaced live recovery mode and recovery counts in Playback Doctor (`D`).
+
+---
+
+## [1.5.6] - 2026-12-20
+
+### Added
+- **Playback progress heartbeat watchdog (`src/audio/pcm_source.rs`, `src/audio/engine_loop_v2.rs`, `src/audio/decode.rs`, `src/audio/hls.rs`).** `HeartbeatProcessor` advances an atomic frame counter on every decoded audio frame; if playback is `Playing` (unpaused) and makes zero forward progress for 15 seconds (e.g. half-open TCP socket or silently dead stream), the engine automatically triggers output recovery instead of sitting silently forever.
+- **Two-stage auto-reconnect with silent background slow-poll and live countdown (`src/app/reconnect.rs`, `src/ui/model.rs`, `src/ui/controls.rs`).** After fast backoff attempts (`3s, 6s, 12s`) are exhausted, PulseDeck transitions into a quiet 30-second background recovery poll that automatically resumes playback once the network or station comes back, while displaying the live retry countdown in the status bar.
+- **Automatic `.pls` and non-HLS `.m3u` stream resolution with mirror fallback (`src/audio/decode.rs`).** Direct playlist URLs returned by Radio Browser or saved stations are parsed on the fly and tried across up to 5 HTTP/HTTPS mirror entries when the primary server is unreachable.
+- **Consistent `Ctrl+u` input clearing (`Action::ClearInput`) across all text inputs (`src/action.rs`, `src/event.rs`, `src/keybindings/`, `src/app/`).** Pressing `Ctrl+u` now clears the active query or field in Search (`/`), Library Filter (`Ctrl+l`), Command Palette (`:`), EQ Save Preset (`s`), and Station Editor.
+
+### Changed
+- **Resilient stream HTTP client (`src/audio/decode.rs`).** Added a single silent 350 ms retry on transient HTTP `502`/`503`/`504` and connection reset errors, enforced a strict 5-hop HTTP/HTTPS-only redirect policy, and rejected `text/html` / captive-portal responses with a clear error before feeding them to the decoder.
+- **Human-readable playback errors in the status bar (`src/ui/controls.rs`).** Raw Rust/TCP/HTTP error strings (DNS lookup failures, connection refused, TLS errors, 404/403/503, timeouts, captive portals) are translated into concise plain-language status messages while preserving full technical details in Playback Doctor (`D`).
+
+---
+
+## [1.5.5] - 2026-12-20
+
+### Fixed
+- **Fixed premature `"Reconnect failed"` on the final reconnect attempt (`src/app/reconnect.rs`).** Tracked `in_flight` state so `drive_reconnect` no longer aborts the final reconnect attempt 16 ms after launching it while it is still connecting. Also eliminated a potential integer-underflow panic if `backoff_seconds` is empty, synced the equalizer on reconnect, and recorded accurate attempt counts in Playback Doctor diagnostics.
+- **Prevented stale `intentional_stop` from blocking auto-reconnect (`src/app/playback.rs`, `src/app/audio_status.rs`).** Starting playback from any entry point (library, search, discover, recent, reconnect, startup, or station editor) now immediately clears `intentional_stop`, and `AudioStatus::Playing` resets `reconnect_attempts` to `0`.
+- **Panic-isolated audio output backend (`src/audio/output_manager.rs`).** Wrapped `cpal`/`rodio` device open, strict switch, reopen, and sink creation inside `panic_guard::run_quiet` so a backend panic on hot-unplugged or flaky audio hardware turns into a recoverable `EngineError::Output` instead of killing the audio engine thread.
+- **`EINTR` resilience across live stream reads and packet demuxing (`src/audio/stream_source.rs`, `src/audio/symphonia_backend.rs`).** Transparently retries `ErrorKind::Interrupted` (e.g. from terminal resize `SIGWINCH`) while still honoring generation cancellation immediately.
+- **Higher mid-stream glitch tolerance and finite sample guard (`src/audio/symphonia_backend.rs`, `src/audio/pcm_source.rs`).** Raised consecutive corrupt-packet tolerance from 3 to 16 frames to survive Icecast/Shoutcast ad splices, sanitized non-finite decoded samples to `0.0`, and capped consecutive empty decoder frames at 64 to prevent audio-thread spin loops.
+
+---
+
+## [1.5.4] - 2026-12-20
+
+### Fixed
+- **Self-healing DSP biquad guard against NaN/Inf frames.** `BiquadState::process` now sanitizes non-finite input samples to `0.0` and resets its delay registers (`z1`/`z2`) if the filter output ever becomes non-finite, preventing a single corrupt decoded frame from permanently poisoning EQ audio output.
+- **Closed IPv4-mapped IPv6 and CGNAT SSRF gaps in `mpris:artUrl`.** `validated_https_art_url` now unwraps IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`, etc.) and blocks RFC 6598 CGNAT (`100.64.0.0/10`) in addition to loopback, RFC 1918 private, link-local, multicast, and IPv6 ULA ranges.
+- **UTF-8 BOM stripping in M3U playlist imports.** `from_m3u` now strips leading UTF-8 byte order marks (`\u{feff}`) so playlists exported by Windows tools parse cleanly.
+- **Consistent Unicode character bounds across all text inputs.** Library Filter (`Ctrl+l`) now counts Unicode characters instead of UTF-8 bytes, and Search (`/`) and Command Palette (`:`) enforce a 128-character limit for both typed and pasted text.
+
+### Improved
+- **Comprehensive v1.5.4 hardening test suite (2000+ tests).** Added property-based DSP stability tests, audio engine EQ clamping tests, IPv6/CGNAT SSRF tests, MPRIS Unicode dash splitting tests, M3U proptest fuzzing, malformed TOML EQ preset recovery tests, Serbian/emoji cursor-editing tests, and end-to-end Smart Auto EQ, Edit/Remove/Undo, Command Palette, and 80x24 overlay rendering integration tests.
+
+---
+
+## [1.5.3] - 2026-12-20
+
+### Fixed
+- **Clean up dangling custom EQ preset references on delete.** Deleting a user-saved EQ preset (`d`) now sweeps all saved stations in `library.json` and the global config so any profile referencing the deleted preset name falls back to `"custom"` while keeping its 5-band curve intact.
+- **Sync equalizer on station removal and undo (`f` / `u`).** Removing or restoring a playing station with a per-station EQ override now immediately updates the live audio engine.
+
+### Improved
+- **Updated in-app Help (`h`).** Added documentation for `EQ Mode`, `EQ Auto-Preamp`, EQ overlay shortcuts (`p`/`P`, `m`, `a`, `s`, `d`, `c`), and Station Editor `Ctrl+t` URL testing and paste support.
+- **Property-based TOML round-trip fuzzing for Smart EQ.** Extended `config_validation_round_trip` proptests to fuzz `eq_enabled`, `eq_mode`, `eq_auto_preamp`, `eq_bands`, and `[audio.eq_presets]`.
+
+---
+
+## [1.5.2] - 2026-12-20
+
+### Fixed
+- **Complete equalizer hot-reload (`pulsedeck.toml`).** Live config reload now updates `eq_mode`, `eq_auto_preamp`, and `[audio.eq_presets]` in addition to `eq_enabled`, `eq_preset`, and `eq_bands`.
+- **Full `keybindings.json` support for 1.5.1 actions.** Registered all Smart EQ and Station Editor actions (`eq_cycle_mode`, `eq_toggle_auto_preamp`, `eq_cycle_preset_prev`, `eq_clear_station_profile`, `eq_start_save_preset`, `eq_delete_preset`, `eq_save_input`, `station_editor_test_url`, `station_editor_clear_field`, `station_editor_delete_word`, and cursor movement actions) in the keybinding parser.
+- **Accurate `Test URL` (`Ctrl+t`) stream probing.** Validates URL scheme/host before connecting and rejects non-audio responses (`text/html`, `application/json`, `image/*`, `video/*`) with a clear error instead of reporting a false-positive `HTTP 200`.
+- **Removed duplicate `sync_equalizer()` calls** during playback start and search audition/confirm.
+- **Sanitized per-station EQ values on library load.** Clamps `eq_bands` from `library.json` to `[-12, 12]` dB and trims `eq_preset` and `favicon`.
+
+### Improved
+- **Bracketed Paste across all text inputs.** Terminal clipboard pasting (`Event::Paste`) now works in Search (`/`), Library Filter (`Ctrl+l`), Command Palette (`:`), and EQ Save Preset (`s`), in addition to the Station Editor, with newline stripping and length bounds.
+- **Equalizer visibility in Station Details (`i`), Playback Doctor (`d`), and Command Palette (`:`).** Station Details now displays the effective or per-station EQ profile, the TUI Playback Doctor reports live EQ mode and Auto-Preamp status, and Command Palette includes quick commands to toggle EQ, cycle EQ mode, toggle Auto-Preamp, and reset EQ to Flat.
+
+---
+
+## [1.5.1] - 2026-12-20
+
+### Added
+- **Smart Equalizer 2.0 (`E`).** Three EQ modes (`Global`, `Per-Station`, and `Smart Auto`) with clear precedence (`Per-Station override > Smart Auto by genre/tags > Global`), a live `Source:` indicator in the EQ overlay, and a compact `[EQ: ...]` chip in the main status bar.
+- **10 built-in radio presets & custom user presets.** Expanded built-in presets to `Flat`, `Warm`, `Vocal`, `Bass Boost`, `Late Night`, `Rock`, `Jazz`, `Electronic`, `Acoustic`, and `Talk / News`. Save (`s`) and delete (`d`) up to 32 custom presets under `[audio.eq_presets]` in `pulsedeck.toml`, cycle presets with `p`/`P`, switch modes with `m`, toggle auto-preamp with `a`, and clear a station's override with `c`.
+- **Click-free EQ DSP & Auto-Preamp headroom protection.** Switching presets, stations, or bypass now glides smoothly over ~20 ms with zero audible clicks or pops. Auto-Preamp (`eq_auto_preamp = true` by default) automatically attenuates headroom when bands are boosted so audio never clips even with loudness normalisation off.
+- **Station Editor upgrades (`n` / `Ctrl+e`).** Added an optional `Tags` field (comma-separated, preserved alongside favicon and per-station EQ on edit), per-field cursor movement (`Left`/`Right`/`Home`/`End`/`Ctrl+a`/`Ctrl+e`), `Ctrl+u` clear field, `Ctrl+w` delete word, terminal Bracketed Paste support for pasting stream URLs cleanly, and async **Test URL** (`Ctrl+t`) to probe HTTP status, content type, and bitrate before saving.
+- **Settings & diagnostics integration.** Added `EQ Mode` and `EQ Auto-Preamp` rows to Settings (`,`, still fits standard 80x24 terminals) and expanded `pulsedeck doctor` and `pulsedeck config init` to report EQ mode, auto-preamp, custom preset count, and per-station EQ profiles.
+
+### Improved
+- **Active-stream URL migration on edit.** Editing the stream URL of the currently playing station now updates the active playback URL and reconnects cleanly without stranding playback on the old URL.
+- **Hardened MPRIS artwork validation (`mpris:artUrl`).** Strict `Url` + `IpAddr` validation rejects `localhost`, `.local`/`.internal` hosts, private/loopback/link-local/multicast IPs, embedded credentials (`user:pass@`), and oversized URLs (>512 chars).
+- **Smarter MPRIS track splitting.** Supports en-dash (`–`) separators in addition to `" - "` and avoids splitting when the left side matches the station name.
+
+---
+
+## [1.5.0] - 2026-12-20
+
+### Added
+- **Pure-Rust 5-band graphic equalizer (`E`).** Shape live audio across 60 Hz (low shelf), 250 Hz, 1 kHz, 4 kHz (peaking), and 12 kHz (high shelf) from -12 to +12 dB with built-in presets (`Flat`, `Warm`, `Vocal`, `Bass Boost`, `Late Night`, and `Custom`). Runs in the PCM pipeline before loudness normalisation and volume control, applies live without restarting streams, persists to `pulsedeck.toml` (`eq_enabled`, `eq_preset`, `eq_bands`) with hot-reload, and adds zero new crate dependencies.
+- **Manual Add & Edit Station modal (`n` / `Ctrl+e`).** Add custom internet radio streams directly inside the TUI (Name, Stream URL, Genre, Country) or edit any saved station in place, with URL validation, automatic migration of favorites/preset slots when a URL changes, immediate persistence to `library.json`, and matching Command Palette entries.
+- **Station artwork in Linux/BSD desktop media widgets (`mpris:artUrl`).** Station favicons from Radio Browser are now stored on saved stations and published as `mpris:artUrl` (strictly validated `https://` URLs) so GNOME, KDE, lock screens, and `playerctl` display station logos alongside track metadata.
+
+### Fixed
+- **Smooth glide when switching loudness normalisation off mid-stream.** Turning loudness normalisation off while a station was playing used to jump straight back to 0 dB on the next frame, causing an audible click or level jump. The gain now glides linearly back to 0 dB at 120 dB/s (at most 100 ms) before resetting.
+- **No stale loudness gain in the Playback Doctor.** Stopping playback, encountering an error, or switching to a new station now resets the reported gain, and the Playback Doctor only shows the live gain while playing or paused.
+- **Multichannel AAC in MP4/fMP4 fails fast.** `HeAacDecoder::try_new` now inspects the `AudioSpecificConfig` channel configuration (not only ADTS headers) and rejects >2-channel streams up front as unsupported instead of failing repeatedly per packet.
+- **MPRIS `Pause` works while connecting.** Desktop media widgets show `Connecting` as playing; clicking Pause during connection now cancels the pending stream instead of being ignored.
+
+### Improved
+- **`media_controls` hot-reloads without restart.** Toggling `media_controls` in `pulsedeck.toml` now starts or stops the MPRIS D-Bus service live.
+- **Settings overlay fits standard 80×24 terminals.** The settings popup now expands up to the terminal margins on smaller windows and switches to compact single-line rows when height is tight, instead of showing "Settings Too Compact".
+- **Cleaner MPRIS track metadata.** Tracks formatted as `"Artist - Song"` are now split into `xesam:artist` and `xesam:title`, with the station name in `xesam:album` (plain titles without a separator keep the station as artist).
+- **`pulsedeck doctor` reports 1.5.x audio & media settings.** Adds loudness normalisation and 5-band equalizer status to the Audio section and MPRIS / D-Bus session bus detection to the Configuration section.
+
+### Changed
+- Moved `rodio`'s `symphonia-all` feature to `[dev-dependencies]` (only used by a decoder comparison test) and removed the redundant `package.homepage` field from `Cargo.toml`.
+
+---
+
 ## [1.4.0] - 2026-10-15
 
 ### Added

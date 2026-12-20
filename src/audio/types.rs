@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::equalizer::EqControl;
 use super::loudness::LevelControl;
 
 /// Monotonically increasing counter allocated per `Play` command.
@@ -205,6 +206,10 @@ pub(super) struct PlaybackOptions {
     /// Loudness normalisation settings, shared with the streams being played so
     /// that changes reach the one that is already running.
     pub(super) level: Arc<LevelControl>,
+    /// 5-band equalizer settings, shared with the streams being played.
+    pub(super) eq: Arc<EqControl>,
+    /// Monotonic counter incremented on every decoded audio frame for stall detection.
+    pub(super) playback_heartbeat: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for PlaybackOptions {
@@ -214,6 +219,8 @@ impl Default for PlaybackOptions {
             target_volume: 0.8,
             preferred_device: None,
             level: Arc::new(LevelControl::default()),
+            eq: Arc::new(EqControl::default()),
+            playback_heartbeat: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 }

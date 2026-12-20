@@ -26,6 +26,8 @@ pub(super) struct ApiBrowseStation {
     #[serde(default)]
     homepage: String,
     #[serde(default)]
+    favicon: String,
+    #[serde(default)]
     bitrate: u32,
     #[serde(default)]
     lastcheckok: Option<u8>,
@@ -56,10 +58,17 @@ pub(super) fn map_api_station(api: ApiBrowseStation) -> Option<Station> {
         language: api.language.trim().to_string(),
         codec: api.codec.trim().to_ascii_uppercase(),
         homepage: api.homepage.trim().to_string(),
+        favicon: api.favicon.trim().to_string(),
         last_check_ok: api.lastcheckok.map(|value| value == 1),
         votes: api.votes,
         click_count: api.clickcount,
         health: StationHealth::default(),
+        eq_preset: None,
+        eq_bands: None,
+        backup_urls: Vec::new(),
+        custom_tags: Vec::new(),
+        play_count: 0,
+        listen_seconds: 0,
     })
 }
 
@@ -105,6 +114,7 @@ mod tests {
             language: String::new(),
             codec: String::new(),
             homepage: String::new(),
+            favicon: String::new(),
             bitrate: 128,
             lastcheckok: None,
             votes: None,
@@ -152,6 +162,7 @@ mod tests {
         api.language = " Bosnian ".to_string();
         api.codec = "mp3".to_string();
         api.homepage = " https://example.com ".to_string();
+        api.favicon = " https://example.com/icon.png ".to_string();
         api.lastcheckok = Some(1);
         api.votes = Some(42);
         api.clickcount = Some(1200);
@@ -162,6 +173,7 @@ mod tests {
         assert_eq!(station.language, "Bosnian");
         assert_eq!(station.codec, "MP3");
         assert_eq!(station.homepage, "https://example.com");
+        assert_eq!(station.favicon, "https://example.com/icon.png");
         assert_eq!(station.last_check_ok, Some(true));
         assert_eq!(station.votes, Some(42));
         assert_eq!(station.click_count, Some(1200));

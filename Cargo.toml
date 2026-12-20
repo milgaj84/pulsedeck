@@ -1,12 +1,11 @@
 [package]
 name = "pulsedeck"
-version = "1.4.0"
+version = "1.7.2"
 edition = "2021"
 rust-version = "1.89"
 description = "A focused terminal internet radio player with fast search, saved stations, themes, visualizers, and resilient playback"
 license = "MIT"
 repository = "https://github.com/milgaj84/pulsedeck"
-homepage = "https://github.com/milgaj84/pulsedeck"
 readme = "README.md"
 keywords = ["radio", "tui", "music", "streaming", "catppuccin"]
 categories = ["command-line-utilities", "multimedia::audio"]
@@ -25,7 +24,7 @@ crossterm = "0.29"
 tokio = { version = "1", features = ["full"] }
 
 # Audio playback
-rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+rodio = { version = "0.20", default-features = false }
 cpal = "0.15"
 libc = "0.2"
 
@@ -69,6 +68,7 @@ mpris = ["dep:mpris-server", "dep:async-io", "dep:futures-lite"]
 
 [dev-dependencies]
 proptest = "1"
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
 
 [package.metadata.docs.rs]
 all-features = true

@@ -29,6 +29,7 @@ impl App {
                     Ok(true) => {
                         self.mark_library_dirty();
                         self.remember_removed_station(station, removed_index, removed_genre);
+                        self.sync_equalizer();
                         self.set_info_notice("Station removed. Press u to undo");
                     }
                     Ok(false) => {}
@@ -78,6 +79,7 @@ impl App {
             .position(|visible| station_url_matches(&visible.url, &station.url))
             .unwrap_or(0);
         self.mark_library_dirty();
+        self.sync_equalizer();
         self.set_info_notice(format!("Restored station: {station_name}"));
     }
 

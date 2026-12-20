@@ -193,3 +193,18 @@ pub(super) fn palette_terminal() -> ThemePalette {
         vol_empty: Color::DarkGray, // ANSI 8
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::theme::ThemeName;
+
+    #[test]
+    fn all_theme_palettes_build_cleanly() {
+        for theme in ThemeName::ALL {
+            let p = theme.palette();
+            // Smoke check that accent and error colors are distinct from background
+            assert_ne!(p.highlight, p.bg);
+            assert_ne!(p.error, p.bg);
+        }
+    }
+}

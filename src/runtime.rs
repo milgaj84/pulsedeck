@@ -14,6 +14,8 @@ const MULTI_QUERY_THRESHOLD: usize = 5;
 type SearchWorkerResponse = (String, Result<Vec<radio::Station>, String>);
 type MetadataRefreshWorkerResponse = Result<(usize, Vec<radio::Station>, usize), String>;
 type DiscoverWorkerResponse = Result<Vec<radio::Station>, String>;
+type UrlTestWorkerResponse = (String, Result<String, String>);
+type LibraryCheckWorkerResponse = crate::radio::library_check::LibraryCheckSummary;
 
 pub struct AppDriver<A: RadioApi = RadioBrowserApi> {
     api: Arc<A>,
@@ -23,6 +25,10 @@ pub struct AppDriver<A: RadioApi = RadioBrowserApi> {
     metadata_rx: tokio::sync::mpsc::UnboundedReceiver<MetadataRefreshWorkerResponse>,
     discover_tx: tokio::sync::mpsc::UnboundedSender<DiscoverWorkerResponse>,
     discover_rx: tokio::sync::mpsc::UnboundedReceiver<DiscoverWorkerResponse>,
+    url_test_tx: tokio::sync::mpsc::UnboundedSender<UrlTestWorkerResponse>,
+    url_test_rx: tokio::sync::mpsc::UnboundedReceiver<UrlTestWorkerResponse>,
+    library_check_tx: tokio::sync::mpsc::UnboundedSender<LibraryCheckWorkerResponse>,
+    library_check_rx: tokio::sync::mpsc::UnboundedReceiver<LibraryCheckWorkerResponse>,
     search_debounce: Option<(String, Instant)>,
     /// State for multi-query discover: stores primary results while awaiting fallback fetch.
     pending_primary_results: Option<Vec<radio::Station>>,
@@ -35,6 +41,8 @@ impl<A: RadioApi + 'static> AppDriver<A> {
         let (search_tx, search_rx) = tokio::sync::mpsc::unbounded_channel();
         let (metadata_tx, metadata_rx) = tokio::sync::mpsc::unbounded_channel();
         let (discover_tx, discover_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (url_test_tx, url_test_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (library_check_tx, library_check_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             api: Arc::new(api),
             search_tx,
@@ -43,6 +51,10 @@ impl<A: RadioApi + 'static> AppDriver<A> {
             metadata_rx,
             discover_tx,
             discover_rx,
+            url_test_tx,
+            url_test_rx,
+            library_check_tx,
+            library_check_rx,
             search_debounce: None,
             pending_primary_results: None,
             pending_fallback_tag: None,
@@ -58,6 +70,10 @@ impl<A: RadioApi + 'static> AppDriver<A> {
         self.drain_metadata_refresh_responses(app);
         self.spawn_discover_fetch_if_requested(app);
         self.drain_discover_responses(app);
+        self.spawn_station_url_test_if_requested(app);
+        self.drain_station_url_test_responses(app);
+        self.spawn_library_check_if_requested(app);
+        self.drain_library_check_responses(app);
     }
 
     fn update_search_debounce(&mut self, app: &App) {
@@ -198,6 +214,126 @@ impl<A: RadioApi + 'static> AppDriver<A> {
         self.pending_fallback_tag.is_some()
             && matches!(result, Ok(stations) if stations.len() < MULTI_QUERY_THRESHOLD)
     }
+
+    fn spawn_station_url_test_if_requested(&mut self, app: &mut App) {
+        let Some(url) = app.take_station_url_test_request() else {
+            return;
+        };
+        let tx = self.url_test_tx.clone();
+        tokio::spawn(async move {
+            let outcome = probe_stream_url(&url).await;
+            let _ = tx.send((url, outcome));
+        });
+    }
+
+    fn drain_station_url_test_responses(&mut self, app: &mut App) {
+        while let Ok((url, result)) = self.url_test_rx.try_recv() {
+            app.apply_station_url_test_result(url, result);
+        }
+    }
+
+    fn spawn_library_check_if_requested(&mut self, app: &mut App) {
+        let Some(stations) = app.take_library_health_check_request() else {
+            return;
+        };
+        let tx = self.library_check_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let summary = crate::radio::library_check::check_library_stations(&stations, 6);
+            let _ = tx.send(summary);
+        });
+    }
+
+    fn drain_library_check_responses(&mut self, app: &mut App) {
+        while let Ok(summary) = self.library_check_rx.try_recv() {
+            app.apply_library_health_check_result(summary);
+        }
+    }
+}
+
+fn validate_probe_url(raw: &str) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL is empty".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "invalid URL".to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("unsupported scheme: {other}")),
+    }
+    if parsed.host_str().is_none() {
+        return Err("missing host".to_string());
+    }
+    Ok(parsed)
+}
+
+fn is_non_audio_content_type(main_type: &str) -> bool {
+    let lower = main_type.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "application/json"
+            | "text/css"
+            | "application/javascript"
+            | "text/javascript"
+            | "application/pdf"
+    ) || lower.starts_with("image/")
+        || lower.starts_with("video/")
+}
+
+async fn probe_stream_url(url: &str) -> Result<String, String> {
+    let parsed = validate_probe_url(url)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .user_agent(concat!("PulseDeck/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("client error: {e}"))?;
+
+    let resp = client
+        .get(parsed)
+        .header("Icy-MetaData", "1")
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                "connection timed out".to_string()
+            } else {
+                format!("unreachable ({e})")
+            }
+        })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    let mut parts = vec![format!("HTTP {}", status.as_u16())];
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let main_type = ct.split(';').next().unwrap_or(ct).trim();
+        if !main_type.is_empty() {
+            if is_non_audio_content_type(main_type) {
+                return Err(format!(
+                    "HTTP {} · {} (not an audio stream)",
+                    status.as_u16(),
+                    main_type
+                ));
+            }
+            parts.push(main_type.to_string());
+        }
+    }
+    if let Some(br) = resp
+        .headers()
+        .get("icy-br")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("{br} kbps"));
+    }
+    Ok(parts.join(" · "))
 }
 
 impl Default for AppDriver<RadioBrowserApi> {
@@ -236,6 +372,24 @@ mod tests {
         let mut driver = AppDriver::new(MockRadioApi);
         driver.search_debounce = Some((query.into(), deadline));
         driver
+    }
+
+    #[test]
+    fn probe_url_validation_and_content_type_filter() {
+        assert!(validate_probe_url("https://stream.example.com/live.mp3").is_ok());
+        assert!(validate_probe_url("http://radio.example.org:8000/stream").is_ok());
+        assert!(validate_probe_url("").is_err());
+        assert!(validate_probe_url("file:///etc/passwd").is_err());
+        assert!(validate_probe_url("ftp://example.com/live.mp3").is_err());
+
+        assert!(is_non_audio_content_type("text/html"));
+        assert!(is_non_audio_content_type("application/json"));
+        assert!(is_non_audio_content_type("image/png"));
+        assert!(!is_non_audio_content_type("audio/mpeg"));
+        assert!(!is_non_audio_content_type("audio/aac"));
+        assert!(!is_non_audio_content_type("application/ogg"));
+        assert!(!is_non_audio_content_type("application/vnd.apple.mpegurl"));
+        assert!(!is_non_audio_content_type("application/octet-stream"));
     }
 
     #[test]

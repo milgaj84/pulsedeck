@@ -166,14 +166,15 @@ fn compose_parts<'a>(
     max_width: usize,
 ) -> LineParts<'a> {
     let indicator_width = 1;
-    let buffer_width = buffer.map(|b| b.len()).unwrap_or(0);
-    let separator_after_indicator = SEPARATOR.len();
+    let sep_chars = SEPARATOR.chars().count();
+    let buffer_width = buffer.map(|b| b.chars().count()).unwrap_or(0);
+    let separator_after_indicator = sep_chars;
     let volume_width = if volume.is_empty() {
         0
     } else {
-        SEPARATOR.len() + volume.len()
+        sep_chars + volume.chars().count()
     };
-    let elapsed_width = elapsed.map(|e| SEPARATOR.len() + e.len()).unwrap_or(0);
+    let elapsed_width = elapsed.map(|e| sep_chars + e.chars().count()).unwrap_or(0);
     let fixed_width =
         indicator_width + buffer_width + separator_after_indicator + volume_width + elapsed_width;
 
@@ -212,7 +213,8 @@ fn compose_station_track<'a>(
             if available <= station_and_track_sep + 1 {
                 (cow_truncate(station, available), None)
             } else {
-                let total_content = station.len() + station_and_track_sep + t.len();
+                let total_content =
+                    station.chars().count() + station_and_track_sep + t.chars().count();
                 if total_content <= available {
                     (Cow::Borrowed(station), Some(Cow::Borrowed(t)))
                 } else {
@@ -230,7 +232,10 @@ fn truncate_station_and_track<'a>(
     available: usize,
     sep_width: usize,
 ) -> (Cow<'a, str>, Option<Cow<'a, str>>) {
-    let station_space = station.len().min(available - sep_width - 1);
+    let station_space = station
+        .chars()
+        .count()
+        .min(available.saturating_sub(sep_width + 1));
     let track_space = available - station_space - sep_width;
     if track_space <= 1 {
         (cow_truncate(station, available), None)
@@ -894,5 +899,13 @@ mod property_tests {
             prop_assert!(combined.starts_with(expected_indicator));
             prop_assert!(combined.ends_with('%'));
         }
+    }
+
+    #[test]
+    fn compose_station_track_counts_chars_not_utf8_bytes_for_serbian_cyrillic() {
+        // "Радио Београд" = 13 chars (25 bytes), "Песма" = 5 chars (10 bytes), sep = 3 -> 21 chars total
+        let (st, tr) = compose_station_track("Радио Београд", Some("Песма"), 24);
+        assert_eq!(st.as_ref(), "Радио Београд");
+        assert_eq!(tr.as_deref(), Some("Песма"));
     }
 }

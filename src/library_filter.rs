@@ -19,6 +19,18 @@ pub fn station_matches_query(station: &Station, query: &str) -> bool {
 
     let lower_query = effective_query.to_lowercase();
 
+    // `@group` filters exclusively against user-defined custom tags/groups.
+    if let Some(group_query) = lower_query.strip_prefix('@') {
+        let group_query = group_query.trim();
+        if group_query.is_empty() {
+            return !station.custom_tags.is_empty();
+        }
+        return station
+            .custom_tags
+            .iter()
+            .any(|tag| tag.to_lowercase().contains(group_query));
+    }
+
     if station.name.to_lowercase().contains(&lower_query) {
         return true;
     }
@@ -28,14 +40,14 @@ pub fn station_matches_query(station: &Station, query: &str) -> bool {
     }
 
     station
-        .tags
-        .iter()
+        .all_tags()
         .any(|tag| tag.to_lowercase().contains(&lower_query))
 }
 
 /// Filter stations by case-insensitive substring match on name, genre, or any tag.
 /// Empty/whitespace-only query returns the full input unchanged.
 /// Query is truncated to 256 characters before matching.
+#[cfg(test)]
 pub fn filter_stations<'a>(stations: &'a [Station], query: &str) -> Vec<&'a Station> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -56,6 +68,19 @@ mod tests {
         let mut station = Station::basic(name, "http://test", genre, "US", 128);
         station.tags = tags.into_iter().map(String::from).collect();
         station
+    }
+
+    #[test]
+    fn at_prefix_filters_exclusively_on_custom_tags() {
+        let mut s1 = make_station("Nightride FM", "Synthwave", vec!["work"]);
+        s1.custom_tags = vec!["focus".to_string(), "coding".to_string()];
+        let s2 = make_station("Work Radio", "Pop", vec!["work"]);
+
+        assert!(station_matches_query(&s1, "@focus"));
+        assert!(station_matches_query(&s1, "coding"));
+        assert!(!station_matches_query(&s2, "@work"));
+        assert!(station_matches_query(&s1, "@"));
+        assert!(!station_matches_query(&s2, "@"));
     }
 
     #[test]

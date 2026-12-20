@@ -94,3 +94,34 @@ fn render_now_playing(frame: &mut Frame, area: Rect, app: &UiModel<'_>) {
 
     frame.render_widget(paragraph, area);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn header_renders_logo_and_live_station_name() {
+        let st =
+            crate::radio::Station::basic("Banja Luka FM", "https://bl.fm/1", "Rock", "BA", 128);
+        let mut app = crate::app::App::new(crate::favorites::Library::in_memory(vec![st]));
+        app.playback.view.playing_url = Some("https://bl.fm/1".to_string());
+        app.playback.view.state = PlaybackState::Playing;
+
+        let model = crate::ui::model::UiModel::from(&app);
+        let backend = TestBackend::new(90, 2);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, f.area(), &model)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("P U L S E"));
+        assert!(rendered.contains("Banja Luka FM"));
+        assert!(rendered.contains("LIVE"));
+    }
+}

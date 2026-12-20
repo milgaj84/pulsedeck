@@ -45,14 +45,23 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &UiModel<'_>) {
         }
         (PlaybackState::Connecting, _) => {
             status_chip(&mut spans, "◌", "TUNE", Style::default().fg(theme::warm()));
-            spans.push(Span::styled(
-                "Connecting...",
-                Style::default().fg(theme::warm()),
-            ));
+            let msg = app
+                .reconnect_countdown
+                .as_deref()
+                .unwrap_or("Connecting...");
+            spans.push(Span::styled(msg, Style::default().fg(theme::warm())));
         }
         (PlaybackState::Error(e), _) => {
             status_chip(&mut spans, "✗", "ERROR", theme::error());
-            spans.push(Span::styled(e.as_str(), theme::error()));
+            let friendly = humanize_playback_error(e);
+            if let Some(countdown) = &app.reconnect_countdown {
+                spans.push(Span::styled(
+                    format!("{friendly} · {countdown}"),
+                    theme::error(),
+                ));
+            } else {
+                spans.push(Span::styled(friendly, theme::error()));
+            }
         }
         _ => {
             status_chip(&mut spans, "■", "STOP", theme::dim());
@@ -79,6 +88,11 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &UiModel<'_>) {
             sort_mode_chip(app.sort_mode),
             Style::default().fg(theme::accent_secondary()),
         ));
+    }
+
+    if let Some(eq_chip) = app.equalizer.compact_chip() {
+        spans.push(Span::styled("  ", theme::dim()));
+        spans.push(Span::styled(eq_chip, theme::cyan()));
     }
 
     if let Some(remaining) = app.sleep_timer.remaining(std::time::Instant::now()) {
@@ -134,7 +148,7 @@ fn volume_bar_fill(app: &UiModel<'_>) -> String {
     let filled = if app.muted {
         0
     } else {
-        app.volume as usize / 5
+        (app.volume as usize / 5).min(20)
     };
 
     "█".repeat(filled)
@@ -144,9 +158,9 @@ fn volume_bar_empty(app: &UiModel<'_>) -> String {
     let filled = if app.muted {
         0
     } else {
-        app.volume as usize / 5
+        (app.volume as usize / 5).min(20)
     };
-    let empty = 20 - filled;
+    let empty = 20usize.saturating_sub(filled);
 
     "░".repeat(empty)
 }
@@ -228,6 +242,26 @@ fn footer_line(app: &UiModel<'_>) -> Line<'static> {
         ),
         InputMode::Normal => normal_mode_footer(app),
         InputMode::SleepTimer => normal_mode_footer(app),
+        InputMode::Equalizer => hint_line(
+            &[
+                ("←/→", "Band"),
+                ("↑/↓", "±1dB"),
+                ("p/P", "Preset"),
+                ("m", "Mode"),
+                ("s/d", "Save/Del"),
+                ("Space", "Bypass"),
+                ("Esc", "Close"),
+            ],
+            Some("equalizer"),
+        ),
+        InputMode::EqualizerSave => hint_line(
+            &[("Enter", "Save preset"), ("Esc", "Cancel")],
+            Some("save EQ preset"),
+        ),
+        InputMode::StationEditor => hint_line(
+            &[("Tab/↑↓", "Field"), ("Enter", "Save"), ("Esc", "Cancel")],
+            Some("station editor"),
+        ),
         InputMode::LibraryFilter => hint_line(
             &[("↑↓", "Move"), ("Enter", "Play"), ("Esc", "Back")],
             Some("filtering library"),
@@ -328,6 +362,60 @@ fn hint_line(
     }
 
     Line::from(spans)
+}
+
+/// Turn raw network/HTTP/decoder errors into short, readable messages for the
+/// status bar while leaving clear PulseDeck messages intact.
+pub(crate) fn humanize_playback_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("web page instead of audio") {
+        return "Station returned a web page instead of audio".to_string();
+    }
+    if lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+    {
+        return "No internet / DNS unreachable".to_string();
+    }
+    if lower.contains("connection refused") {
+        return "Station refused connection".to_string();
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "Station timed out".to_string();
+    }
+    if raw == "HTTP 403" {
+        return "Access denied by station (HTTP 403)".to_string();
+    }
+    if raw == "HTTP 404" {
+        return "Stream not found (HTTP 404)".to_string();
+    }
+    if lower.contains("too many redirects") || lower.contains("blocked redirect") {
+        return "Stream redirect loop or unsupported redirect".to_string();
+    }
+    if lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake")
+    {
+        return "Secure connection (TLS) failed".to_string();
+    }
+    if lower.contains("connection reset") || lower.contains("broken pipe") {
+        return "Station dropped the connection".to_string();
+    }
+    if raw == "HTTP 401" {
+        return "Station requires authentication (HTTP 401)".to_string();
+    }
+    if raw == "HTTP 410" {
+        return "Stream is no longer available (HTTP 410)".to_string();
+    }
+    if raw == "HTTP 429" {
+        return "Too many requests to station (HTTP 429)".to_string();
+    }
+    if raw == "HTTP 502" || raw == "HTTP 503" || raw == "HTTP 504" {
+        return format!("Station server temporarily unavailable ({raw})");
+    }
+    raw.to_string()
 }
 
 #[cfg(test)]
@@ -467,5 +555,70 @@ mod tests {
         for normal_only in ["Space", "Visualizer", "Details", "Stop"] {
             assert!(!text.contains(normal_only), "{text}");
         }
+    }
+
+    #[test]
+    fn humanize_playback_error_simplifies_common_network_and_http_errors() {
+        assert_eq!(
+            humanize_playback_error("Connection failed: dns error: failed to lookup address"),
+            "No internet / DNS unreachable"
+        );
+        assert_eq!(
+            humanize_playback_error("Connection failed: connection refused"),
+            "Station refused connection"
+        );
+        assert_eq!(
+            humanize_playback_error("Connection failed: stream read timed out after 8 seconds"),
+            "Station timed out"
+        );
+        assert_eq!(
+            humanize_playback_error("HTTP 403"),
+            "Access denied by station (HTTP 403)"
+        );
+        assert_eq!(
+            humanize_playback_error("HTTP 404"),
+            "Stream not found (HTTP 404)"
+        );
+        assert_eq!(
+            humanize_playback_error("HTTP 503"),
+            "Station server temporarily unavailable (HTTP 503)"
+        );
+        assert_eq!(
+            humanize_playback_error("Connection failed: station returned a web page instead of audio (possible captive portal)"),
+            "Station returned a web page instead of audio"
+        );
+        assert_eq!(
+            humanize_playback_error("Connection failed: invalid peer certificate: Expired"),
+            "Secure connection (TLS) failed"
+        );
+        assert_eq!(
+            humanize_playback_error("Connection failed: too many redirects (limit 5)"),
+            "Stream redirect loop or unsupported redirect"
+        );
+        assert_eq!(
+            humanize_playback_error("Connection failed: Connection reset by peer"),
+            "Station dropped the connection"
+        );
+        assert_eq!(
+            humanize_playback_error("HTTP 410"),
+            "Stream is no longer available (HTTP 410)"
+        );
+        assert_eq!(
+            humanize_playback_error("HTTP 429"),
+            "Too many requests to station (HTTP 429)"
+        );
+        assert_eq!(
+            humanize_playback_error("Opus audio with 6 channels is not supported"),
+            "Opus audio with 6 channels is not supported"
+        );
+    }
+
+    #[test]
+    fn volume_bar_clamps_out_of_range_volume_without_underflow() {
+        let mut app = crate::app::App::new(crate::favorites::Library::in_memory(vec![]));
+        app.playback.volume = 150;
+        let model = crate::ui::model::UiModel::from(&app);
+        assert_eq!(volume_bar_fill(&model).chars().count(), 20);
+        assert_eq!(volume_bar_empty(&model).chars().count(), 0);
     }
 }

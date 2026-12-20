@@ -74,6 +74,7 @@ impl App {
 
         if self.send_audio_command(AudioCommand::Play(station.url)) {
             self.sync_volume();
+            self.sync_equalizer();
         }
 
         self.select_playing();

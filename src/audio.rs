@@ -6,6 +6,7 @@ mod codec;
 mod codecs;
 pub(super) mod decode;
 pub(super) mod engine_loop_v2;
+pub mod equalizer;
 mod hls;
 mod loudness;
 mod metadata;
@@ -37,6 +38,7 @@ use std::sync::{Arc, Mutex};
 
 pub(super) const HARDWARE_OUTPUT_ERROR_PREFIX: &str = "Hardware output error:";
 
+pub use equalizer::{EqControl, EqMode, EqPreset, EQ_BAND_COUNT};
 pub use loudness::LevelControl;
 pub use types::DeviceRecoveryConfig;
 
@@ -55,6 +57,14 @@ pub enum AudioCommand {
         enabled: bool,
         target_lufs: f32,
     },
+    /// Switch the 5-band equalizer on or off and update band gains (dB).
+    SetEqualizer {
+        enabled: bool,
+        gains_db: [i8; EQ_BAND_COUNT],
+        auto_preamp: bool,
+    },
+    /// Pause playback instead of auto-reopening fallback speakers when the output device disappears.
+    SetPauseOnDeviceDisconnect(bool),
 }
 
 /// Status updates sent from the audio thread back to the UI.
@@ -88,6 +98,8 @@ pub enum AudioStatus {
         active: Option<String>,
         error: String,
     },
+    /// Active output device disappeared and playback was paused per `pause_on_device_disconnect`.
+    DeviceDisconnected,
 }
 
 /// Abstraction for sending commands to and receiving status from an audio backend.
@@ -107,6 +119,7 @@ pub struct AudioEngine {
     cmd_tx: mpsc::Sender<AudioCommand>,
     pub status_rx: mpsc::Receiver<AudioStatus>,
     level: Arc<LevelControl>,
+    _eq: Arc<EqControl>,
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -119,8 +132,10 @@ impl AudioEngine {
         let (status_tx, status_rx) = mpsc::channel::<AudioStatus>();
 
         let level = Arc::new(LevelControl::default());
+        let eq = Arc::new(EqControl::default());
         let sample_buffer_clone = sample_buffer.clone();
         let engine_level = Arc::clone(&level);
+        let engine_eq = Arc::clone(&eq);
         std::thread::spawn(move || {
             engine_loop_v2::EngineLoop::run(
                 cmd_rx,
@@ -128,6 +143,7 @@ impl AudioEngine {
                 sample_buffer_clone,
                 recovery_config,
                 engine_level,
+                engine_eq,
             );
         });
 
@@ -135,6 +151,7 @@ impl AudioEngine {
             cmd_tx,
             status_rx,
             level,
+            _eq: eq,
         }
     }
 }

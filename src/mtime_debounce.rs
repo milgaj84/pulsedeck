@@ -27,6 +27,13 @@ impl MtimeDebounce {
         }
     }
 
+    /// Update the recorded baseline mtime after an internal save so our own write
+    /// does not trigger a redundant hot-reload.
+    pub fn reset_baseline(&mut self, current_mtime: Option<SystemTime>) {
+        self.last_mtime = current_mtime;
+        self.pending_since = None;
+    }
+
     /// Check whether a stabilized mtime change is ready for processing.
     ///
     /// Returns `true` only when:
