@@ -57,15 +57,15 @@ That's the loop. **Search → Preview → Save → Listen.** Everything else is 
 
 **🎵 Listening**
 - 30,000+ stations via radio-browser.info
-- Smooth fade transitions between stations
-- Auto-reconnect on stream dropout
+- Perceptual volume curve with click-free resume fade-in and smooth fade transitions
+- Two-stage auto-reconnect, playback heartbeat watchdog, and per-station backup URL failover
 - HLS (`.m3u8`) radio streams in MPEG-TS, packed audio or fragmented MP4 (CMAF), AAC, MP3, Opus, AC-3 and E-AC-3, with track titles and AES-128 or SAMPLE-AES encryption (DRM-protected and video streams are not supported)
 - Opus, Vorbis, FLAC, AAC (including HE-AAC at full quality), MP3, AC-3 and E-AC-3 stations
 - Loudness normalisation: stations that are mastered 10 LU louder or quieter than the rest are brought to one level, gently and with a limiter against clipping (on by default; switch it off in settings)
 - Smart 5-band graphic equalizer (`E`): live click-free 60 Hz–12 kHz biquad EQ with `Global`, `Per-Station`, and genre-aware `Smart Auto` modes, Auto-Preamp clipping protection, 10 built-in presets, and custom saved presets
-- Live audio output device switching
-- Media keys and desktop player widgets on Linux and the BSDs (MPRIS): play/pause, next/previous station, stop and volume from your keyboard, GNOME/KDE panel or `playerctl`, with station artwork, artist, and song shown
-- Sleep timer (fade out and stop)
+- Live audio output device switching and automatic pause on device disconnect
+- Media keys and desktop player widgets on Linux and the BSDs (MPRIS): play/pause, next/previous station, stop, quit and volume from your keyboard, GNOME/KDE panel or `playerctl`, with station artwork, artist, and song shown
+- Sleep timer with 30-second smooth fade-out
 - Desktop notifications for track changes
 
 </td><td>
@@ -73,10 +73,11 @@ That's the loop. **Search → Preview → Save → Listen.** Everything else is 
 **📚 Your Library**
 - Stations persist between sessions
 - Favorites float to the top (★)
-- Genre tabs, fuzzy filter, sort modes
-- Add custom streams (`n`) and edit saved stations (`Ctrl+e`) right in the TUI with tags, clipboard paste, cursor editing, and live `Ctrl+t` URL testing
-- Station presets (like TV channel buttons)
-- Import/export as M3U or JSON
+- Genre tabs, fuzzy filter, `@group` custom station groups, listening stats (`Most Played` sort)
+- Add custom streams (`n`) and edit saved stations (`Ctrl+e`) right in the TUI with groups, tags, backup mirror URLs, clipboard paste, cursor editing, and live `Ctrl+t` URL testing
+- Track bookmarks (`saved_tracks.json`) and OSC 52 clipboard copy (track title / station URL)
+- Concurrent library health scanner (`pulsedeck check` and in-TUI)
+- Station presets (like TV channel buttons) and M3U/JSON import/export
 
 </td></tr>
 <tr><td>
@@ -94,8 +95,9 @@ That's the loop. **Search → Preview → Save → Listen.** Everything else is 
 - Customizable keybindings (JSON)
 - Unified TOML config with hot-reload
 - Crash-resistant atomic file persistence
-- Command palette (`:` or `Ctrl+p`)
-- CLI mode for import/export/backup
+- Command palette & fuzzy quick-switcher (`:`, `Ctrl+p`, or `Ctrl+k`)
+- Waybar / Polybar / tmux live status integration (`pulsedeck status`)
+- CLI mode for import/export/check/status/doctor
 - Works on Windows, Linux, macOS, WSL
 
 </td></tr>
@@ -165,7 +167,7 @@ PulseDeck is keyboard-driven. Press `h` anytime for the full reference.
 
 | Key | What |
 | :--- | :--- |
-| `:` / `Ctrl+p` | Command palette |
+| `:` / `Ctrl+p` / `Ctrl+k` | Command palette & fuzzy station quick-switcher |
 | `*` | Toggle favorite |
 | `Ctrl+l` | Filter library |
 | `Ctrl+1`–`5` | Assign preset slot |
@@ -203,6 +205,7 @@ output_device = "Built-in Speakers"
 default_volume = 80
 loudness_normalization = true   # even out the volume of different stations
 loudness_target_lufs = -16      # -30 to -10; settings offer -14, -16, -18, -23
+pause_on_device_disconnect = true  # pause instead of blasting fallback speakers on unplug
 eq_enabled = false              # 5-band graphic equalizer (press E in TUI)
 eq_mode = "global"              # global | per_station | smart_auto
 eq_auto_preamp = true           # automatic headroom attenuation when boosting bands
@@ -254,6 +257,9 @@ pulsedeck config init                # generate default pulsedeck.toml
 pulsedeck config show                # print the effective configuration
 pulsedeck keybindings validate       # check your keybindings file
 pulsedeck keybindings list           # list every effective keybinding
+pulsedeck check                      # concurrent dead-link & latency scan across your library
+pulsedeck check --dead-only          # list only unreachable stations (also supports --json)
+pulsedeck status                     # live playback status for Waybar / Polybar / tmux (--json / --format)
 pulsedeck doctor                     # diagnostics: paths, config, audio, loudness, equalizer, media controls, library
 pulsedeck doctor --network           # also check the Radio Browser servers
 ```
@@ -296,7 +302,7 @@ If something goes wrong, press `d` for the Playback Doctor — it shows diagnost
 <summary>Code quality</summary>
 
 - Zero clippy warnings (`cargo clippy -- -D warnings`)
-- 2000+ tests: unit, integration, state-transition, and property-based (proptest)
+- 2100+ tests: unit, integration, state-transition, and property-based (proptest)
 - Strict architecture: business logic has zero UI dependencies
 - Trait-abstracted I/O (audio, network, notifications) for testability
 - CI: fmt, clippy, test, release build, dependency audit
