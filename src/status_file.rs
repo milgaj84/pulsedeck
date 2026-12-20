@@ -195,6 +195,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_live_status_file_removes_stale_dead_pid_file() {
         let nanos = std::time::SystemTime::now()

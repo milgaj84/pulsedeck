@@ -6,8 +6,8 @@ PulseDeck tracks the latest release. Security updates are backported to the most
 
 | Version | Supported |
 | ------- | --------- |
-| 1.5.x   | ✅ |
-| < 1.5   | ❌ |
+| 1.7.x   | ✅ |
+| < 1.7   | ❌ |
 
 ## Reporting a Vulnerability
 
